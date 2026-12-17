@@ -103,7 +103,7 @@ internal static class ShaderModelBridge
         }
 
         ReadStructure(shader, model, blobs);
-                MergeGlobalsReflection(model);
+        MergeGlobalsReflection(model);
 
                 Diag($"{model.Name}: blobs={blobs.Length} payloads={model.Payloads.Count} " +
                      $"props={model.Properties.Count} subShaders={model.SubShaders.Count} " +
@@ -177,64 +177,50 @@ internal static class ShaderModelBridge
     }
 
     /// <summary>
-            /// Give every sub-program the union of the <c>$Globals</c> reflection that
-            /// shares its own block size.
-            ///
-            /// <para>Unity records the constant-buffer table per compiled variant, and a
-            /// variant only lists the members it references. Merging across variants is
-            /// only sound within one block size: <c>$Globals</c> is packed per variant,
-            /// so a shader whose variants keep 176-byte and 320-byte blocks puts the
-            /// same property at different offsets in each. Merging those would name a
-            /// row after a property that lives at a different offset in this variant --
-            /// a silently wrong uniform name, worse than a placeholder.</para>
-            /// </summary>
-            private static void MergeGlobalsReflection(ShaderModel model)
-            {
-                var programs = model.SubShaders
-                    .SelectMany(s => s.Passes)
-                    .SelectMany(p => p.SubPrograms)
-                    .ToList();
-                if (programs.Count == 0) return;
+    /// Fill gaps in variant reflection using compatible layouts from the same pass.
+    /// Passes can have equally sized buffers with different properties at the same bytes.
+    /// </summary>
+    internal static void MergeGlobalsReflection(ShaderModel model)
+    {
+        foreach (var pass in model.SubShaders.SelectMany(subShader => subShader.Passes))
+            MergePassGlobalsReflection(pass);
+    }
 
-                // 按 block size 分桶，桶内才能安全求并集。
-                var buckets = new Dictionary<int, List<ShaderConstantBufferMember>>();
-                var contested = new Dictionary<int, HashSet<int>>();
-                foreach (var sp in programs)
-                    foreach (var cb in sp.ConstantBuffers)
-                    {
-                        if (cb.Name != "$Globals" || cb.Size <= 0) continue;
-                        if (!buckets.TryGetValue(cb.Size, out var bucket))
-                        {
-                            buckets[cb.Size] = bucket = new List<ShaderConstantBufferMember>();
-                            contested[cb.Size] = new HashSet<int>();
-                        }
-                        foreach (var m in cb.Members)
-                        {
-                            if (string.IsNullOrEmpty(m.Name)) continue;
-                            var have = bucket.FirstOrDefault(x => x.Offset == m.Offset);
-                            if (have is null) bucket.Add(m);
-                            // 同桶同偏移两个名字：该属性在同一布局里被重用了，不可信。
-                            else if (!string.Equals(have.Name, m.Name, StringComparison.Ordinal))
-                                contested[cb.Size].Add(m.Offset);
-                        }
-                    }
+    private static void MergePassGlobalsReflection(ShaderPass pass)
+    {
+        var buffersBySize = pass.SubPrograms.SelectMany(program => program.ConstantBuffers)
+            .Where(buffer => buffer.Name == "$Globals" && buffer.Size > 0)
+            .GroupBy(buffer => buffer.Size);
 
-                foreach (var (size, bucket) in buckets)
-                    bucket.RemoveAll(m => contested[size].Contains(m.Offset));
+        foreach (var buffers in buffersBySize)
+        {
+            var members = buffers.SelectMany(buffer => buffer.Members)
+                .Where(member => !string.IsNullOrEmpty(member.Name) && member.Offset >= 0
+                    && EndOffset(member) <= buffers.Key)
+                .DistinctBy(member => (member.Name, member.Offset, member.Type, member.Dim,
+                    member.IsMatrix, member.RowCount, ArraySize: Math.Max(1, member.ArraySize)))
+                .ToArray();
+            var compatible = members.Where(member => !members.Any(other =>
+                !ReferenceEquals(member, other) && Conflicts(member, other))).ToArray();
 
-                foreach (var sp in programs)
-                {
-                    var globals = sp.ConstantBuffers.FirstOrDefault(c => c.Name == "$Globals");
-                    if (globals is null) continue;
-                    if (!buckets.TryGetValue(globals.Size, out var bucket) || bucket.Count == 0) continue;
-                    foreach (var m in bucket)
-                        if (!globals.Members.Any(x => x.Offset == m.Offset)) globals.Members.Add(m);
-                }
+            foreach (var buffer in buffers)
+                foreach (var member in compatible)
+                    if (!buffer.Members.Any(existing => Conflicts(member, existing)))
+                        buffer.Members.Add(member);
+        }
+    }
 
-                foreach (var (size, bucket) in buckets.OrderBy(kv => kv.Key))
-                    Diag($"$Globals size {size}: {bucket.Count} member(s), " +
-                         $"{contested[size].Count} contested offset(s) dropped");
-            }
+    private static bool Conflicts(ShaderConstantBufferMember left, ShaderConstantBufferMember right) =>
+        left.Name == right.Name || (left.Offset < EndOffset(right) && right.Offset < EndOffset(left));
+
+    private static long EndOffset(ShaderConstantBufferMember member)
+    {
+        // Matrix rows and array elements start at 16-byte boundaries in a DXBC cbuffer.
+        int elements = Math.Max(1, member.ArraySize);
+        long elementSize = member.IsMatrix ? Math.Max(1, member.RowCount) * 16L : Math.Clamp(member.Dim, 1, 4) * 4L;
+        long stride = (elementSize + 15) / 16 * 16;
+        return member.Offset + (elements - 1) * stride + elementSize;
+    }
 
         /// <summary>
         /// The ShaderLab structure: sub-shaders, their tags, and each pass with its
@@ -258,7 +244,13 @@ internal static class ShaderModelBridge
 
             foreach (var p in ss.Passes)
             {
-                var pass = new ShaderPass { Name = p.Name ?? "" };
+                var pass = new ShaderPass
+                {
+                    Name = p.Name ?? "",
+                    Kind = (ShaderPassKind)p.Type,
+                    GrabTextureName = p.TextureName.String,
+                    UsePassName = p.UseName.String,
+                };
                 ReadTags(p.Tags, pass.Tags);
                 ReadNameIndices(p, pass);
                 ReadState(p, pass, model.Name);
@@ -536,7 +528,7 @@ internal static class ShaderModelBridge
             globals.Size = Math.Max(globals.Size, common.Size);
             foreach (var m in common.Members)
             {
-                if (globals.Members.Any(x => x.Name == m.Name && x.Offset == m.Offset)) continue;
+                if (globals.Members.Any(existing => Conflicts(m, existing))) continue;
                 globals.Members.Add(m);
             }
         }
