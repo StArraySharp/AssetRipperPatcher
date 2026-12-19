@@ -6,6 +6,7 @@ using AssetRipper.IO.Files;
 using AssetRipper.Processing;
 using AssetRipperPatcher.Patching;
 using AssetRipperPatcher.Patches;
+using AssetRipperPatcher.Preprocessing;
 using AssetRipperPatcher.WebUi;
 using HarmonyLib;
 
@@ -36,6 +37,12 @@ class Program
         // 失败却返回 0 会让它们以为导出成功。
         if (args.Length >= 2)
         {
+            if (args.Length != 2 || args.Any(a => a.StartsWith("--", StringComparison.Ordinal)))
+            {
+                Console.Error.WriteLine("Expected one input and one output path. Check for unknown options with --help.");
+                Environment.ExitCode = 2;
+                return;
+            }
             Environment.ExitCode = RunHeadlessExport(args[0], args[1]) ? 0 : 1;
             return;
         }
@@ -43,10 +50,12 @@ class Program
         // GUI 模式：确保设置文件存在（首次运行会写入推荐默认值），
         // 这样 Web UI 的「设置」页读到的就是同一份配置，而不是内存里的代码默认值。
         AppSettings.LoadOrCreate();
+        PatcherSettings.LoadIntoAppState();
 
                 // --legacy-ui 保留 AssetRipper 原版 Web 界面作为回退；默认走新的 Photino 桌面外壳。
                 if (AppState.UseLegacyUi)
                 {
+                    AssetPreprocessorRegistry.EnsureLoaded();
                     WebApplicationLauncher.Launch(args);
                     return;
                 }
@@ -71,6 +80,8 @@ class Program
             Logger.Info(LogCategory.General, $"Headless export: input='{inputPath}' output='{outputPath}'");
 
             FullConfiguration settings = AppSettings.LoadOrCreate();
+            PatcherSettings.LoadIntoAppState();
+            AssetPreprocessorRegistry.EnsureLoaded();
             settings.LogConfigurationValues();
             ExportHandler exportHandler = new(settings);
 
@@ -100,25 +111,29 @@ class Program
                 return false;
             }
 
-            if (Directory.Exists(fullOutput))
+            bool incremental = CommandLineOptions.Incremental || AssetTypeFilterPatch.HasSelector;
+            if (incremental) AppState.DeterministicGuid = true;
+            GameData gameData = exportHandler.LoadAndProcess([fullInput], LocalFileSystem.Instance);
+            if (!incremental && Directory.Exists(fullOutput))
             {
                 Logger.Info(LogCategory.Export, $"Clearing export directory '{fullOutput}'...");
                 Directory.Delete(fullOutput, true);
             }
 
-            GameData gameData = exportHandler.LoadAndProcess([fullInput], LocalFileSystem.Instance);
             AppState.CommandLineGameData = gameData;
 
             // 脚本引用改写要按工程的 Unity 版本筛选包（UGUI 3.x 要求 Unity 6）。
             // 在这里取一次：MetaPtrPatch 是纯静态的，拿不到 GameData。
             MetaPtrPatch.ExportVersion = gameData.GameBundle.GetMaxUnityVersion();
 
-            exportHandler.Export(gameData, fullOutput, LocalFileSystem.Instance);
+            ProjectOutput.Run(fullOutput, incremental, CommandLineOptions.RepairReferences,
+                target => exportHandler.Export(gameData, target, LocalFileSystem.Instance));
             Logger.Info(LogCategory.General, "Export completed.");
             ShaderExportPatch.ReportShaderTally();
             MonoBehaviourReadPatch.ReportLenientStats();
                         TypeTreeReadPatch.ReportLenientStats();
             NativePluginsPatch.ReportPackageSummary();
+            AssetPreprocessorRegistry.ReportSummary();
             return true;
         }
         catch (Exception ex)
@@ -188,6 +203,26 @@ class Program
             return false;
         }
 
+        if (new[] { Environment.CurrentDirectory, AppContext.BaseDirectory }
+            .Select(Normalize).Any(path => string.Equals(path, output, comparison) || IsSubPathOf(path, output, comparison)))
+        {
+            refusal = $"output contains the working directory or the application ('{output}')";
+            return false;
+        }
+        foreach (var folder in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyDocuments })
+        {
+            var path = Environment.GetFolderPath(folder);
+            if (path.Length != 0 && string.Equals(output, Normalize(path), comparison))
+            {
+                refusal = $"output is a personal folder ('{output}')";
+                return false;
+            }
+        }
+        if (new[] { "Desktop", "Documents", "Downloads" }.Contains(Path.GetFileName(output), StringComparer.OrdinalIgnoreCase))
+        {
+            refusal = $"unsafe output directory ('{output}')";
+            return false;
+        }
         return true;
     }
 

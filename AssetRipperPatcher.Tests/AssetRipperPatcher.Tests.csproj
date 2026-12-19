@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AssetRipperPatcher\AssetRipperPatcher.csproj" />
+    <!-- 预处理插件的公开契约：测试里直接实现 IAssetPreprocessor / 编译插件 DLL。 -->
+    <ProjectReference Include="..\AssetRipperPatcher.Preprocessing\AssetRipperPatcher.Preprocessing.csproj" />
     <!-- 分析器同时以普通引用的形式暴露给测试（主工程那边是 Analyzer 引用，代码不可见）。 -->
     <ProjectReference Include="..\AssetRipperPatcher.Tools\AssetRipperPatcher.Tools.csproj" />
   </ItemGroup>

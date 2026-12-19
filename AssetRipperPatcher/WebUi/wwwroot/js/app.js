@@ -2,6 +2,7 @@
 // 纯 ES module，无框架 —— 桌面壳里没必要时引入 React 这种体量的运行时。
 
 import { api, shell, isNativeShell } from './api.js';
+import { createSelection } from './selection.js';
 import { i18n } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -473,6 +474,14 @@ function renderClassPanel() {
 
 // ---------------------------------------------------------------- 资源列表
 
+const selection = createSelection({
+    preview: row => selectAsset(row),
+    clearPreview: clearSelection,
+    busy: () => state.busyKind,
+    started: () => switchToBusy('export'),
+    notify: toast,
+});
+
 let loadAssetsToken = 0;
 
 async function loadAssets() {
@@ -503,7 +512,10 @@ async function loadAssets() {
             return; // 有更新的请求在跑，丢弃这次结果
         }
 
+        // Unity PathIDs can exceed Number.MAX_SAFE_INTEGER.
+        for (const row of page.items) row.pathId = row.pathIdText;
         state.rows = page.items;
+        selection.setPage(page.items);
         state.total = page.total;
 
         if (page.total === 0) {
@@ -530,14 +542,10 @@ function renderRows(page) {
     const tbody = $('asset-rows');
     const fragment = document.createDocumentFragment();
 
-    for (const row of page.items) {
+    for (const [index, row] of page.items.entries()) {
         const tr = document.createElement('tr');
         tr.dataset.pathId = String(row.pathId);
         tr.dataset.path = row.collectionPath;
-        if (state.selected && state.selected.pathId === row.pathId && state.selected.path === row.collectionPath) {
-            tr.classList.add('is-selected');
-        }
-
         const tone = toneFor(row.className);
         tr.innerHTML = `
             <td class="col-name"></td>
@@ -551,7 +559,7 @@ function renderRows(page) {
         tr.querySelector('.col-size').textContent = row.sizeBytes ? formatBytes(row.sizeBytes) : '—';
         tr.querySelector('.col-dim').textContent = row.width && row.height ? `${row.width}×${row.height}` : '—';
 
-        tr.addEventListener('click', () => selectAsset(row, tr));
+        selection.bindRow(tr, index);
         fragment.append(tr);
     }
 
@@ -589,27 +597,33 @@ function formatBytes(bytes) {
 
 // ---------------------------------------------------------------- 详情面板
 
-async function selectAsset(row, tr) {
-    document.querySelectorAll('#asset-rows tr.is-selected').forEach((element) => element.classList.remove('is-selected'));
-    tr?.classList.add('is-selected');
+const referenceTrail = [];
+async function selectAsset(row, tab = null) {
+    if (!tab) referenceTrail.length = 0;
+    state.detail = null;
     state.selected = { path: row.collectionPath, pathId: row.pathId, row };
         // 窄屏下详情面板是抽屉式（CSS 只在 .has-selection 时显示），必须同步这个类。
         document.querySelector('.split')?.classList.add('has-selection');
         const hasPreview = row.preview || row.audio || row.model || row.video || row.font;
-    state.detailTab = hasPreview ? 'preview' : 'info';
+    state.detailTab = tab ?? (hasPreview ? 'preview' : 'info');
 
     const panel = $('detail');
     panel.innerHTML = `<div class="detail__placeholder">${t('common.loading')}</div>`;
 
     try {
-        state.detail = await api.detail(row.collectionPath, row.pathId);
+        const detail = await api.detail(row.collectionPath, row.pathId);
+        if (state.selected?.row !== row) return;
+        detail.pathId = row.pathId;
+        state.detail = detail;
         renderDetail();
     } catch (error) {
+        if (state.selected?.row !== row) return;
         panel.innerHTML = `<div class="detail__placeholder">${escapeHtml(t('common.readFailed'))}: ${escapeHtml(error.message)}</div>`;
     }
 }
 
 function clearSelection() {
+    referenceTrail.length = 0;
     state.selected = null;
     state.detail = null;
     document.querySelector('.split')?.classList.remove('has-selection');
@@ -630,6 +644,7 @@ function renderDetail() {
         tabs.push(['preview', 'detail.tab.preview']);
     }
     tabs.push(['info', 'detail.tab.info']);
+    tabs.push(['references', 'refs.title']);
     if (detail.previews?.includes('text')) {
         tabs.push(['text', 'detail.tab.text']);
     }
@@ -675,7 +690,71 @@ function renderDetail() {
     renderDetailBody(panel.querySelector('.detail__body'), detail, state.detailTab);
 }
 
+function renderReferences(body, row) {
+    const toolbar = document.createElement('div');
+    toolbar.className = 'reference-toolbar';
+    const list = document.createElement('div');
+    body.replaceChildren(toolbar, list);
+    const button = (parent, text, click) => {
+        const node = document.createElement('button');
+        node.type = 'button';
+        node.textContent = text;
+        node.addEventListener('click', click);
+        parent.append(node);
+        return node;
+    };
+    const follow = next => {
+        next.pathId = next.pathIdText;
+        selection.focus(next);
+        selectAsset(next, 'references');
+    };
+    if (referenceTrail.length) {
+        button(toolbar, '‹ ' + t('refs.back'), () => follow(referenceTrail.pop()));
+    }
+    let active = 0;
+    const outgoing = button(toolbar, t('refs.out'), () => load('out'));
+    const incoming = button(toolbar, t('refs.in'), () => load('in'));
+    async function load(direction, offset = 0) {
+        const token = ++active;
+        const current = direction === 'out' ? outgoing : incoming;
+        for (const option of [outgoing, incoming]) option.classList.toggle('is-active', option === current);
+        if (!offset) list.textContent = t('common.loading');
+        try {
+            const page = await api.references(row, direction, offset);
+            if (token !== active || !body.isConnected) return;
+            current.textContent = t('refs.' + direction) + ' (' + page.total + ')';
+            if (!offset) list.textContent = page.total ? '' : t('refs.empty');
+            for (const item of page.items) {
+                const link = button(list, item.name || '#' + item.pathIdText, () => {
+                    referenceTrail.push(row);
+                    follow(item);
+                });
+                link.className = 'reference-link';
+                const info = document.createElement('small');
+                info.textContent = [item.className, item.collection, '#' + item.pathIdText].join(' · ');
+                link.append(info);
+                link.title = item.originalPath || info.textContent;
+            }
+            const next = offset + page.items.length;
+            if (next < page.total) {
+                const more = button(list, t('common.loadMore'), () => {
+                    more.remove();
+                    load(direction, next);
+                });
+                more.className = 'reference-link';
+            }
+        } catch (e) {
+            if (token === active) list.textContent = e.message;
+        }
+    }
+    load('out');
+}
+
 function renderDetailBody(body, detail, tab) {
+    if (tab === 'references') {
+        renderReferences(body, state.selected.row);
+        return;
+    }
     if (tab === 'info') {
         const table = document.createElement('table');
         table.className = 'props';
@@ -982,7 +1061,7 @@ async function doReset() {
         state.outputPath = '';
         state.total = 0;
                 treeLoaded = false;
-                clearSelection();
+        selection.reset();
         document.querySelector('.split')?.classList.remove('has-selection');
         $('asset-rows')?.replaceChildren();
         $('asset-count').textContent = '—';
@@ -1026,6 +1105,7 @@ async function startLoad(paths) {
     try {
         setStatus(t('common.importing'));
         await api.load(paths);
+        selection.reset();
         switchToBusy('import');
     } catch (error) {
         toast(error.message, 'error');
@@ -1064,6 +1144,13 @@ async function pollOperation() {
 
         if (!operation || operation.state !== 'running') {
             stopBusy();
+            if (operation?.kind === 'selection') {
+                const ok = operation.state === 'done';
+                const message = ok ? t('export.done') + ' · ' + operation.outputPath : operation.error?.split('\n')[0];
+                toast(message || t('export.failed'), ok ? 'success' : 'error', ok ? 5500 : 10000);
+                setStatus(t(ok ? 'common.ready' : 'common.failed'));
+                return;
+            }
             if (operation?.state === 'done') {
                 toast(operation.kind === 'export' ? t('export.done') : t('import.done'), 'success');
                 if (operation.outputPath) {
@@ -1092,7 +1179,7 @@ async function pollOperation() {
         $('global-progress').value = percent;
                 // 长任务的消息来自日志行，英文/中文都可能，但标签统一用任务类型，
                 // 避免用户看到「Exporting 'xxx'」这种与当前任务无关的措辞。
-                $('status-line').textContent = `${operation.kind === 'export' ? t('common.exporting') : t('common.importing')} ${percent}%`;
+                $('status-line').textContent = `${operation.kind === 'load' ? t('common.importing') : t('common.exporting')} ${percent}%`;
                 updateExportProgress(operation);
     } catch {
         // 轮询失败忽略，下一次重试
@@ -1158,7 +1245,8 @@ async function startExport() {
     }
 
     try {
-        await api.exportProject(outputPath, $('export-subfolder').checked);
+        await api.exportProject(outputPath, $('export-subfolder').checked,
+            $('export-incremental').checked, $('repair-references').checked);
         $('export-progress').hidden = false;
         $('progress-bar').value = 0;
         $('progress-percent').textContent = '0%';
@@ -1220,16 +1308,29 @@ function renderSettings(settings) {
         save.appearance = 'accent';
         save.textContent = t('common.save');
         save.addEventListener('click', async () => {
+            for (const input of root.querySelectorAll('.settings__number')) {
+                if (!input.reportValidity()) {
+                    return;
+                }
+            }
             if (pending.size === 0) {
                 toast(t('common.noChange'), 'info');
                 return;
             }
+            const submitted = new Map(pending);
+            save.disabled = true;
             try {
-                await api.saveSettings(Object.fromEntries(pending));
-                pending.clear();
+                state.settingsSnapshot = await api.saveSettings(Object.fromEntries(submitted));
+                for (const [key, value] of submitted) {
+                    if (pending.get(key) === value) {
+                        pending.delete(key);
+                    }
+                }
                 toast(t('common.saved'), 'success');
             } catch (error) {
                 toast(error.message, 'error', 7000);
+            } finally {
+                save.disabled = false;
             }
         });
         actions.append(save);
@@ -1274,6 +1375,21 @@ function buildSettingRow(item, readOnly, pending) {
         control.append(checkLabel);
     } else if (item.type === 'enum') {
         control.append(buildEnumControl(item, readOnly, pending));
+    } else if (item.type === 'number') {
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.className = 'settings__number';
+        input.min = item.min;
+        input.max = item.max;
+        input.step = '1';
+        input.placeholder = t('settings.automatic');
+        input.setAttribute('aria-label', item.label);
+        input.value = item.value ?? '';
+        input.disabled = readOnly;
+        input.addEventListener('input', () => {
+            pending.set(item.key, input.value === '' ? '' : String(input.valueAsNumber));
+        });
+        control.append(input);
     } else {
         const input = document.createElement('fluent-text-input');
         input.value = item.value ?? '';
@@ -1586,6 +1702,11 @@ function rerenderAfterLanguageChange() {
 // ---------------------------------------------------------------- 绑定
 
 function bind() {
+    $('export-incremental').addEventListener('change', () => {
+        const enabled = $('export-incremental').checked;
+        if (enabled) $('export-subfolder').checked = false;
+        $('export-subfolder').disabled = enabled;
+    });
     document.querySelectorAll('.rail__item[data-nav]').forEach((item) => {
         item.addEventListener('click', () => setView(item.dataset.nav));
     });
@@ -1703,7 +1824,7 @@ async function main() {
     try {
         const operation = await api.operation();
         if (operation?.state === 'running') {
-            switchToBusy(operation.kind === 'export' ? 'export' : 'import');
+            switchToBusy(operation.kind === 'load' ? 'import' : 'export');
         }
     } catch {
         /* 忽略 */

@@ -1,27 +1,21 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using AssetRipper.Assets;
 using AssetRipper.Assets.Metadata;
 using AssetRipper.Assets.Traversal;
-using AssetRipper.Export.UnityProjects;
 
 namespace AssetRipperPatcher.Patches;
 
 /// <summary>
-/// 资源去重的核心：给一条资源算出"内容指纹"。
-///
-/// <para><b>指纹不含什么。</b>名字、PathID、所属文件都不参与——两条名字不同但
-/// 数据完全一样的纹理就是同一份资源，正是要去掉的那种重复。</para>
-///
-/// <para><b>指纹含什么。</b>沿 <c>WalkStandard</c> 走一遍所有字段：基本值按键值
-/// 原样喂进哈希，引用（PPtr）只记"这里有个引用"而不记它指向谁。原因有两层：
-/// 指向的 PathID 在每个文件里独立编号，天然不同；而引用目标本身是否相同，
-/// 由调用方按「已经确认合并的等价类」去比较，不能塞进哈希（会形成递归）。</para>
+/// Computes a fingerprint of the fields visited by an asset walk. The caller
+/// resolves the ordered PPtr list in each asset's collection.
 /// </summary>
-internal sealed class AssetFingerprintWalker : AssetWalker
+internal class AssetFingerprintWalker : AssetWalker, IDisposable
 {
     private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-    private readonly byte[] _scratch = new byte[8];
+    private readonly byte[] _buffer = new byte[4096];
+    private int _used;
 
     /// <summary>走完一遍后的指纹；<see cref="Finish"/> 之前为空。</summary>
     public string Value { get; private set; } = "";
@@ -77,6 +71,7 @@ internal sealed class AssetFingerprintWalker : AssetWalker
     public override void VisitPrimitive<T>(T value)
     {
         WriteTag(11);
+        WriteString(typeof(T).Name);
         switch (value)
         {
             case null:
@@ -88,8 +83,21 @@ internal sealed class AssetFingerprintWalker : AssetWalker
             case bool b:
                 WriteTag(b ? (byte)1 : (byte)0);
                 break;
-            case sbyte or byte or short or ushort or int or uint or long or ulong or float or double or char:
-                WriteNumber(Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture));
+            case byte[] bytes:
+                WriteInt(bytes.Length);
+                WriteBytes(bytes);
+                break;
+            case float number:
+                WriteBits(BitConverter.SingleToUInt32Bits(number));
+                break;
+            case double number:
+                WriteBits(BitConverter.DoubleToUInt64Bits(number));
+                break;
+            case byte or ushort or uint or ulong or char:
+                WriteBits(Convert.ToUInt64(value, System.Globalization.CultureInfo.InvariantCulture));
+                break;
+            case sbyte or short or int or long:
+                WriteBits(unchecked((ulong)Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture)));
                 break;
             default:
                 // 其它类型（UnityGuid、Hash128 等）走 ToString：它们都是值语义。
@@ -113,27 +121,66 @@ internal sealed class AssetFingerprintWalker : AssetWalker
     /// <summary>收尾并取出指纹。</summary>
     public string Finish()
     {
+        Flush();
         Value = Convert.ToHexString(_hash.GetHashAndReset());
         return Value;
     }
 
-    private void WriteTag(byte tag) => _hash.AppendData([tag]);
+    private void WriteTag(byte tag) => Reserve(1)[0] = tag;
 
     private void WriteInt(int value)
     {
-        BinaryPrimitives.WriteInt32LittleEndian(_scratch, value);
-        _hash.AppendData(_scratch, 0, 4);
+        BinaryPrimitives.WriteInt32LittleEndian(Reserve(sizeof(int)), value);
     }
 
-    private void WriteNumber(double value)
+    private void WriteBits(ulong value)
     {
-        BinaryPrimitives.WriteDoubleLittleEndian(_scratch, value);
-        _hash.AppendData(_scratch, 0, 8);
+        BinaryPrimitives.WriteUInt64LittleEndian(Reserve(sizeof(ulong)), value);
     }
 
     private void WriteString(string value)
     {
-        WriteInt(value.Length);
-        _hash.AppendData(System.Text.Encoding.UTF8.GetBytes(value));
+        int length = Encoding.UTF8.GetByteCount(value);
+        WriteInt(length);
+        if (length <= _buffer.Length)
+        {
+            Encoding.UTF8.GetBytes(value, Reserve(length));
+        }
+        else
+        {
+            WriteBytes(Encoding.UTF8.GetBytes(value));
+        }
     }
+
+    private Span<byte> Reserve(int length)
+    {
+        if (length > _buffer.Length - _used)
+        {
+            Flush();
+        }
+        Span<byte> destination = _buffer.AsSpan(_used, length);
+        _used += length;
+        return destination;
+    }
+
+    private void WriteBytes(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length <= _buffer.Length)
+        {
+            bytes.CopyTo(Reserve(bytes.Length));
+        }
+        else
+        {
+            Flush();
+            _hash.AppendData(bytes);
+        }
+    }
+
+    private void Flush()
+    {
+        _hash.AppendData(_buffer.AsSpan(0, _used));
+        _used = 0;
+    }
+
+    public void Dispose() => _hash.Dispose();
 }

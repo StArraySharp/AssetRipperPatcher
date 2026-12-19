@@ -86,6 +86,18 @@ public class PatchBindingTests
         PatchRegistrar.EnsureUnambiguousOrder([sample], message => new InvalidOperationException(message));
     }
 
+    [TestCase(500, 500)]
+    [TestCase(-1, Priority.Normal)]
+    public void Equal_effective_priorities_are_rejected_at_registration(int first, int second)
+    {
+        PatchReport sample = PatchRegistrar.DescribeAll(PatcherAssembly).First(r => r.Attr.PatchType == PatchType.Postfix);
+        PatchReport a = sample with { Attr = CloneWithPriority(sample.Attr, first) };
+        PatchReport b = sample with { Attr = CloneWithPriority(sample.Attr, second) };
+
+        Assert.Throws<PatchBindingException>(() => PatchRegistrar.EnsureUnambiguousOrder([a, b],
+            message => new PatchBindingException(message)));
+    }
+
     private static PatchMethodAttribute CloneWithPriority(PatchMethodAttribute source, int priority)
     {
         return new PatchMethodAttribute(source.TargetType, source.MethodName)

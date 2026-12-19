@@ -108,6 +108,7 @@ language switcher:
 |---|---|---|
 | `GET` | `/api/assets` | Paged, filtered asset list |
 | `GET` | `/api/assets/detail` | One asset: property table + available previews |
+| `GET` | `/api/assets/references` | Direct dependencies or incoming references as a page of asset rows |
 | `GET` | `/api/assets/text` | Text content (shader, script, text asset) |
 | `GET` | `/api/assets/json` | Raw reflection walk as JSON |
 | `GET` | `/api/assets/yaml` | Unity YAML for the asset |
@@ -130,9 +131,9 @@ Every endpoint after the list takes the same two identifiers:
 
 | Parameter | Default | Notes |
 |---|---|---|
-| `q` | — | Substring match on the name |
+| `q` | — | Space-separated terms match name, class, collection, path or ID. Use `id:6` for an exact PathID. |
 | `class` | — | Exact class name (`Shader`, `Texture2D`, …) |
-| `collection` | — | Exact collection name |
+| `collection` | — | Exact serialized `collectionPath` from an asset row |
 | `sort` | `class` | `name`, `pathId`, `collection`, `class` |
 | `desc` | `false` | `true` reverses the sort |
 | `offset` | `0` | |
@@ -143,6 +144,9 @@ Every endpoint after the list takes the same two identifiers:
   "items": [
     {
       "pathId": 7,
+      "pathIdText": "7",
+      "catalogVersion": 1,
+      "exportFormats": ["shader", "json", "yaml"],
       "classId": 48,
       "className": "Shader",
       "name": "Rhythm Doctor/Wave",
@@ -173,6 +177,12 @@ error, so the UI can call them unconditionally.
 `path` verbatim — it encodes the bundle/collection chain and is not meant to be
 parsed by a client.
 
+For `GET /api/assets/references`, pass the URL-encoded `collectionPath` as
+`path`, and `pathIdText` as `pathId`. Set `direction=out` (default) for dependencies
+or `direction=in` for incoming references. Paging defaults to `offset=0&limit=100`.
+Use any returned row to navigate another step. The first incoming query builds
+the reverse index for the loaded game.
+
 `GET /api/assets/detail`:
 
 ```json
@@ -199,8 +209,36 @@ actually produce something for this asset.
 |---|---|---|
 | `POST` | `/api/load` | Start importing |
 | `POST` | `/api/export` | Start exporting |
+| `POST` | `/api/assets/export` | Export selected assets as standalone files or a Unity project |
 | `POST` | `/api/reset` | Drop the loaded game |
 | `GET` | `/api/operation` | Current or last operation |
+
+`POST /api/assets/export`
+
+```json
+{
+  "outputPath": "D:\\Exports\\Selected",
+  "format": "shader",
+  "catalogVersion": 1,
+  "assets": [{ "collectionPath": "{\"B\":{\"P\":[]},\"I\":23}", "pathId": "7" }]
+}
+```
+
+Copy `collectionPath`, `pathIdText` (as `pathId` to preserve 64-bit precision), and
+`catalogVersion` from the asset list. Supply an absolute output directory and a
+format in every chosen row's `exportFormats`, or use `auto` to pick each row's
+first format. Filter rows by `className` before submitting to limit the export
+to one type. The `stub` format produces a C# skeleton. Files with conflicting
+names receive unique suffixes. Set `includeDependencies: true` to follow references
+transitively. Additional standalone files use automatic format selection.
+
+Use `format: "project"` for a targeted Unity project export with metadata and
+incremental merging. Each export collection stays together. The API defaults to
+`includeDependencies: false` for all formats, while the UI checks it for projects.
+
+Poll `/api/operation` for kind `selection`. An outdated catalog version or a
+busy exporter returns HTTP 409. Individual failures are logged and mark the
+operation failed after the remaining items have been attempted.
 
 `POST /api/load`
 
@@ -211,11 +249,17 @@ actually produce something for this asset.
 `POST /api/export`
 
 ```json
-{ "outputPath": "D:\\Exports\\MyGame", "createSubfolder": false }
+{ "outputPath": "D:\\Exports\\MyGame", "createSubfolder": false, "incremental": false, "repairReferences": true }
 ```
 
 `createSubfolder: true` appends a timestamped folder under `outputPath`, so
 repeated exports do not overwrite each other.
+
+To update an existing export, use `incremental: true` and `createSubfolder: false`
+with the parent directory of `ExportedProject`. The exporter stages the project,
+preserves local changes and lists conflicts in `.arp-conflicts.json`. Keep
+`.arp-files.json` for the next update. Reference checks write `ARP-References.json`
+unless disabled. Incremental exports still reconcile existing GUIDs when checks are off.
 
 Both return `202`-style semantics with an operation body, and both answer `409`
 if an operation is already running:
@@ -275,9 +319,14 @@ server-sent-events stream; a 600 ms poll is what the UI uses.
 }
 ```
 
-`type` is `bool`, `text`, or `enum`; it decides which control the UI renders.
-Every option carries its own description, which is what lets the UI explain a
-setting's effect the moment it is selected.
+`type` is `bool`, `text`, `enum`, or `number` and determines which control the UI renders.
+Enum options carry their own descriptions. `number` entries expose inclusive `min` and `max` bounds.
+`Export.RemovePackagedDlls` defaults to false. Enable it before import to remove all identified Unity package assemblies from `Assets` after export, including referenced DLLs and their sidecars. The exporter updates `Packages/manifest.json` and remaps known script references. Scripts with no source mapping may lose references. Native plugins and unmatched assemblies are preserved. The CLI flags `--remove-packaged-dlls` and `--no-remove-packaged-dlls` override the saved value.
+
+`Export.RebuildAddressables` defaults to true. When a local catalog has recoverable entries, the exporter generates a Unity Editor tool to infer groups from bundles and register addresses using the exported assets' GUIDs. Disable it to keep only the catalog report. The tool preserves existing entries and does not build bundles.
+
+`Export.DeterministicGuid` is a boolean, disabled by default. `Export.GuidSeed` is an integer from 0 to 2147483647 (default 0). Set both before loading the game. Keep the same seed across exports to reuse generated asset and script GUIDs.
+`Export.SpriteAlphaTolerance` accepts `0`–`254` and has a `null` value in automatic mode.
 
 `readOnly` becomes `true` once a game is loaded: several settings are baked into
 the import and cannot be changed without reloading, so the API refuses the
@@ -289,10 +338,10 @@ update instead of silently ignoring it.
 { "values": { "Export.ShaderExportMode": "Decompile", "Processing.EnableAssetDeduplication": "true" } }
 ```
 
-Values are strings; booleans use `"true"` / `"false"`, enums use the option
-value. Returns `409` with `{"error": …}` when the settings are locked (a game is
-loaded), and `400` when a key or value is not recognised — the two cases differ
-in what the caller should do, so they differ in status.
+Send booleans as `"true"` or `"false"`, enums as option names, and integers as decimal strings such as `"128"`.
+Send `null` or `""` for `Export.SpriteAlphaTolerance` to restore automatic tolerance.
+The endpoint returns `409` with `{"error": …}` when a game is loaded and `400` for an invalid key or value.
+If validation fails, the entire batch is rejected.
 
 ### Log
 

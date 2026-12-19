@@ -76,8 +76,15 @@ export const api = {
             request(`/api/dialog/file?title=${encodeURIComponent(title ?? '')}${multi ? '&multi=true' : ''}`),
 
     load: (paths) => request('/api/load', json({ paths })),
-    exportProject: (outputPath, createSubfolder) =>
-        request('/api/export', json({ outputPath, createSubfolder })),
+    references: (row, direction, offset) => request('/api/assets/references?' + new URLSearchParams({
+        path: row.collectionPath, pathId: row.pathIdText, direction, offset,
+    })),
+    exportAssets: (outputPath, format, rows, includeDependencies) => request('/api/assets/export', json({
+        outputPath, format, includeDependencies, catalogVersion: rows[0].catalogVersion,
+        assets: rows.map(({ collectionPath, pathIdText }) => ({ collectionPath, pathId: pathIdText })),
+    })),
+    exportProject: (outputPath, createSubfolder, incremental, repairReferences) =>
+        request('/api/export', json({ outputPath, createSubfolder, incremental, repairReferences })),
     reset: () => request('/api/reset', { method: 'POST' }),
     operation: () => request('/api/operation'),
 

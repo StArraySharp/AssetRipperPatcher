@@ -29,7 +29,7 @@ namespace AssetRipperPatcher.Patches;
 /// <para><b>3. alpha 轮廓兜底。</b>
 /// 顶点序列也不可信时（点数太少、或包围盒覆盖率明显不足），
 /// 用纹理 alpha 通道重新生成轮廓。容差取 Unity 编辑器默认值 200，
-/// 并在「一个实体像素都没有」时逐级降级（见 <see cref="AlphaTolerances"/>）。</para>
+/// 默认会在轮廓不可用时逐级降低容差，显式指定容差时则使用固定值。</para>
 ///
 /// <para><b>坐标系。</b>
 /// 顶点是「相对 pivot」的像素坐标，加上 <c>Offset</c> 即回到「相对 rect 中心」，
@@ -483,7 +483,7 @@ internal static class SpriteOutlineRepairPatch
 
     /// <summary>
     /// 用纹理 alpha 生成轮廓。
-    /// 容差按 <see cref="AlphaTolerances"/> 逐级回退（200 → 128 → 0），见该字段的说明。
+    /// 未指定固定容差时，按 <see cref="AlphaTolerances"/> 逐级回退（200 → 128 → 0）。
     /// 走的是移植自 Unity 的 <see cref="SpriteUtility"/>，
     /// 结果已是「相对 rect 中心」的像素坐标。
     /// </summary>
@@ -517,7 +517,8 @@ internal static class SpriteOutlineRepairPatch
 
             return BuildOutlineFromPixels(
                 pixels, textureWidth, textureHeight, rect, offset,
-                sprite.PixelsToUnits, rectWidth, rectHeight, SpriteNameOf(sprite));
+                sprite.PixelsToUnits, rectWidth, rectHeight, SpriteNameOf(sprite),
+                AppState.SpriteAlphaTolerance);
         }
         catch (Exception ex)
         {
@@ -543,11 +544,13 @@ internal static class SpriteOutlineRepairPatch
         float pixelsToUnits,
         float rectWidth,
         float rectHeight,
-        string spriteName)
+        string spriteName,
+        byte? fixedTolerance = null)
     {
         bool hasError = false;
         List<List<Vector2>>? firstNonEmpty = null;
-        foreach (byte tolerance in AlphaTolerances)
+        ReadOnlySpan<byte> tolerances = fixedTolerance is byte value ? [value] : AlphaTolerances;
+        foreach (byte tolerance in tolerances)
         {
             // 先按 extrude=0 试（不膨胀，轮廓紧贴 alpha 边界）；
             // 若结果明显退化（点数太少 / 覆盖率不足），再用 extrude=1 重试并择优。
@@ -572,9 +575,9 @@ internal static class SpriteOutlineRepairPatch
             // 退化的 3~4 点碎片上，永远试不到更低容差那一档更好的结果。
             if (IsContoursUsable(contours, rectWidth, rectHeight))
             {
-                if (tolerance != AlphaTolerances[0])
+                if (tolerance != tolerances[0])
                 {
-                    Debug($"{spriteName}: alpha 容差 {AlphaTolerances[0]} 不可用，降级到 {tolerance}");
+                    Debug($"{spriteName}: alpha 容差 {tolerances[0]} 不可用，降级到 {tolerance}");
                 }
                 return contours;
             }
@@ -595,7 +598,7 @@ internal static class SpriteOutlineRepairPatch
 
         Debug($"empty: {spriteName} rect=({rect.X:F1},{rect.Y:F1},{rect.Width:F1},{rect.Height:F1}) " +
             $"tex={textureWidth}x{textureHeight} hasError={hasError} " +
-            $"tolerances=[{string.Join(",", AlphaTolerances)}]");
+            $"tolerances=[{string.Join(",", tolerances.ToArray())}]");
         return new List<List<Vector2>>();
     }
 

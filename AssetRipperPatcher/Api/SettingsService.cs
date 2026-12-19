@@ -2,6 +2,7 @@ using AssetRipper.Export.Configuration;
 using AssetRipper.GUI.Web;
 using AssetRipper.Import.Configuration;
 using AssetRipper.Processing.Configuration;
+using System.Globalization;
 
 namespace AssetRipperPatcher.Api;
 
@@ -37,6 +38,7 @@ internal static class SettingsService
 					Enum<StreamingAssetsMode>("Import.StreamingAssetsMode", import.StreamingAssetsMode),
 					Text("Import.DefaultVersion", import.DefaultVersion.ToString()),
 					Text("Import.TargetVersion", import.TargetVersion.ToString()),
+					Bool("Import.EnablePreprocessors", AppState.PreprocessorsEnabled),
 					Bool("Processing.EnablePrefabOutlining", processing.EnablePrefabOutlining),
 					Bool("Processing.EnableStaticMeshSeparation", processing.EnableStaticMeshSeparation),
 					Enum<BundledAssetsExportMode>("Processing.BundledAssetsExportMode", processing.BundledAssetsExportMode),
@@ -47,7 +49,13 @@ internal static class SettingsService
 					Enum<ImageExportFormat>("Export.ImageExportFormat", export.ImageExportFormat),
 					Enum<LightmapTextureExportFormat>("Export.LightmapTextureExportFormat", export.LightmapTextureExportFormat),
 					Enum<SpriteExportMode>("Export.SpriteExportMode", export.SpriteExportMode),
+					Number("Export.SpriteAlphaTolerance", AppState.SpriteAlphaTolerance, 0, PatcherSettings.MaxSpriteAlphaTolerance),
 					Enum<ShaderExportMode>("Export.ShaderExportMode", export.ShaderExportMode),
+					Bool("Export.RebuildAddressables", AppState.RebuildAddressables),
+					Bool("Export.RemovePackagedDlls", AppState.RemovePackagedDlls),
+					Bool("Export.DeterministicGuid", AppState.DeterministicGuid),
+					Number("Export.GuidSeed", AppState.GuidSeed, 0, int.MaxValue),
+					Bool("Export.ShaderAsm", AppState.ShaderAsm),
 					Enum<TextExportMode>("Export.TextExportMode", export.TextExportMode),
 										Enum<ScriptExportMode>("Export.ScriptExportMode", export.ScriptExportMode),
 					Enum<ScriptLanguageVersion>("Export.ScriptLanguageVersion", export.ScriptLanguageVersion),
@@ -79,6 +87,9 @@ internal static class SettingsService
 
 	private static SettingDto Text(string key, string value)
 		=> new(key, Label(key), Description(key), "text", value, null);
+
+	private static SettingDto Number(string key, int? value, int min, int max)
+		=> new(key, Label(key), Description(key), "number", value?.ToString(CultureInfo.InvariantCulture), null, min, max);
 
 	/// <summary>
 	/// 枚举项。每个选项都带显示名和说明，前端在选择后立即显示对应说明 ——
@@ -119,63 +130,85 @@ internal static class SettingsService
 	}
 
 	/// <summary>设置是否因「已导入资源」而不可修改。</summary>
-		public static bool IsLocked => GameFileLoader.IsLoaded;
+	public static bool IsLocked => GameFileLoader.IsLoaded;
 
-		/// <summary>应用一批键值改动。返回 null 表示成功，否则是错误说明。</summary>
-		public static string? Update(IReadOnlyDictionary<string, string?> values)
+	/// <summary>应用一批键值改动。返回 null 表示成功，否则是错误说明。</summary>
+	public static string? Update(IReadOnlyDictionary<string, string?> values)
+	{
+		if (IsLocked)
 		{
-			if (IsLocked)
-			{
-				return LocalizedText.Get("settings.locked");
-			}
+			return LocalizedText.Get("settings.locked");
+		}
 
+		List<Action> changes = new(values.Count);
 		foreach ((string key, string? value) in values)
 		{
-			string? error = Apply(key, value);
+			string? error = PrepareChange(key, value, changes);
 			if (error is not null)
 			{
 				return error;
 			}
 		}
 
+		foreach (Action change in changes)
+		{
+			change();
+		}
 		Configuration.MaybeSaveToDefaultPath();
+		if (Configuration.SaveSettingsToDisk)
+		{
+			PatcherSettings.Save();
+		}
 		return null;
 	}
 
-	private static string? Apply(string key, string? value)
+	private static string? PrepareChange(string key, string? value, List<Action> changes)
 	{
 		ImportSettings import = Configuration.ImportSettings;
 		ProcessingSettings processing = Configuration.ProcessingSettings;
 		ExportSettings export = Configuration.ExportSettings;
 
+		void Set<T>(T parsed, Action<T> setter) => changes.Add(() => setter(parsed));
+
 		try
 		{
 			switch (key)
 			{
-				case "Import.ScriptContentLevel": import.ScriptContentLevel = Parse<ScriptContentLevel>(value); break;
-				case "Import.StreamingAssetsMode": import.StreamingAssetsMode = Parse<StreamingAssetsMode>(value); break;
-				case "Import.DefaultVersion": import.DefaultVersion = AssetRipper.Primitives.UnityVersion.Parse(value ?? ""); break;
-				case "Import.TargetVersion": import.TargetVersion = AssetRipper.Primitives.UnityVersion.Parse(value ?? ""); break;
+				case "Import.ScriptContentLevel": Set(Parse<ScriptContentLevel>(value), v => import.ScriptContentLevel = v); break;
+				case "Import.StreamingAssetsMode": Set(Parse<StreamingAssetsMode>(value), v => import.StreamingAssetsMode = v); break;
+				case "Import.DefaultVersion": Set(AssetRipper.Primitives.UnityVersion.Parse(value ?? ""), v => import.DefaultVersion = v); break;
+				case "Import.TargetVersion": Set(AssetRipper.Primitives.UnityVersion.Parse(value ?? ""), v => import.TargetVersion = v); break;
+				case "Import.EnablePreprocessors": Set(ParseBool(value), v => AppState.PreprocessorsEnabled = v); break;
 
-				case "Processing.EnablePrefabOutlining": processing.EnablePrefabOutlining = ParseBool(value); break;
-				case "Processing.EnableStaticMeshSeparation": processing.EnableStaticMeshSeparation = ParseBool(value); break;
-				case "Processing.EnableAssetDeduplication": processing.EnableAssetDeduplication = ParseBool(value); break;
-				case "Processing.RemoveNullableAttributes": processing.RemoveNullableAttributes = ParseBool(value); break;
-				case "Processing.PublicizeAssemblies": processing.PublicizeAssemblies = ParseBool(value); break;
-				case "Processing.BundledAssetsExportMode": processing.BundledAssetsExportMode = Parse<BundledAssetsExportMode>(value); break;
+				case "Processing.EnablePrefabOutlining": Set(ParseBool(value), v => processing.EnablePrefabOutlining = v); break;
+				case "Processing.EnableStaticMeshSeparation": Set(ParseBool(value), v => processing.EnableStaticMeshSeparation = v); break;
+				case "Processing.EnableAssetDeduplication": Set(ParseBool(value), v => processing.EnableAssetDeduplication = v); break;
+				case "Processing.RemoveNullableAttributes": Set(ParseBool(value), v => processing.RemoveNullableAttributes = v); break;
+				case "Processing.PublicizeAssemblies": Set(ParseBool(value), v => processing.PublicizeAssemblies = v); break;
+				case "Processing.BundledAssetsExportMode": Set(Parse<BundledAssetsExportMode>(value), v => processing.BundledAssetsExportMode = v); break;
 
-				case "Export.AudioExportFormat": export.AudioExportFormat = Parse<AudioExportFormat>(value); break;
-				case "Export.ImageExportFormat": export.ImageExportFormat = Parse<ImageExportFormat>(value); break;
-				case "Export.LightmapTextureExportFormat": export.LightmapTextureExportFormat = Parse<LightmapTextureExportFormat>(value); break;
-				case "Export.ScriptExportMode": export.ScriptExportMode = Parse<ScriptExportMode>(value); break;
-				case "Export.ScriptLanguageVersion": export.ScriptLanguageVersion = Parse<ScriptLanguageVersion>(value); break;
-				case "Export.ScriptTypesFullyQualified": export.ScriptTypesFullyQualified = ParseBool(value); break;
-				case "Export.ShaderExportMode": export.ShaderExportMode = Parse<ShaderExportMode>(value); break;
-				case "Export.SpriteExportMode": export.SpriteExportMode = Parse<SpriteExportMode>(value); break;
-				case "Export.TextExportMode": export.TextExportMode = Parse<TextExportMode>(value); break;
-								case "Export.ExportUnreadableAssets": export.ExportUnreadableAssets = ParseBool(value); break;
-				case "Export.PreferOriginalTextureExtension": export.PreferOriginalTextureExtension = ParseBool(value); break;
-				case "Export.SaveSettingsToDisk": export.SaveSettingsToDisk = ParseBool(value); break;
+				case "Export.AudioExportFormat": Set(Parse<AudioExportFormat>(value), v => export.AudioExportFormat = v); break;
+				case "Export.ImageExportFormat": Set(Parse<ImageExportFormat>(value), v => export.ImageExportFormat = v); break;
+				case "Export.LightmapTextureExportFormat": Set(Parse<LightmapTextureExportFormat>(value), v => export.LightmapTextureExportFormat = v); break;
+				case "Export.ScriptExportMode": Set(Parse<ScriptExportMode>(value), v => export.ScriptExportMode = v); break;
+				case "Export.ScriptLanguageVersion": Set(Parse<ScriptLanguageVersion>(value), v => export.ScriptLanguageVersion = v); break;
+				case "Export.ScriptTypesFullyQualified": Set(ParseBool(value), v => export.ScriptTypesFullyQualified = v); break;
+				case "Export.ShaderExportMode": Set(Parse<ShaderExportMode>(value), v => export.ShaderExportMode = v); break;
+				case "Export.RebuildAddressables": Set(ParseBool(value), v => AppState.RebuildAddressables = v); break;
+				case "Export.RemovePackagedDlls": Set(ParseBool(value), v => AppState.RemovePackagedDlls = v); break;
+				case "Export.DeterministicGuid": Set(ParseBool(value), v => AppState.DeterministicGuid = v); break;
+				case "Export.GuidSeed":
+					if (!PatcherSettings.TryParseGuidSeed(value, out int seed))
+						return LocalizedText.Get("settings.guidSeed.invalid");
+					Set(seed, v => AppState.GuidSeed = v);
+					break;
+				case "Export.ShaderAsm": Set(ParseBool(value), v => AppState.ShaderAsm = v); break;
+				case "Export.SpriteExportMode": Set(Parse<SpriteExportMode>(value), v => export.SpriteExportMode = v); break;
+				case "Export.SpriteAlphaTolerance": Set(ParseAlphaTolerance(value), v => AppState.SpriteAlphaTolerance = v); break;
+				case "Export.TextExportMode": Set(Parse<TextExportMode>(value), v => export.TextExportMode = v); break;
+				case "Export.ExportUnreadableAssets": Set(ParseBool(value), v => export.ExportUnreadableAssets = v); break;
+				case "Export.PreferOriginalTextureExtension": Set(ParseBool(value), v => export.PreferOriginalTextureExtension = v); break;
+				case "Export.SaveSettingsToDisk": Set(ParseBool(value), v => export.SaveSettingsToDisk = v); break;
 
 				default:
 					return $"Unknown setting: {key}";
@@ -188,8 +221,19 @@ internal static class SettingsService
 
 		return null;
 
+		static byte? ParseAlphaTolerance(string? value)
+		{
+			if (string.IsNullOrEmpty(value))
+			{
+				return null;
+			}
+			return PatcherSettings.TryParseSpriteAlphaTolerance(value, out byte parsed)
+				? parsed
+				: throw new FormatException(LocalizedText.Get("settings.spriteAlphaTolerance.invalid"));
+		}
+
 		static TEnum Parse<TEnum>(string? value) where TEnum : struct, System.Enum
-			=> System.Enum.TryParse(value, ignoreCase: true, out TEnum parsed)
+			=> System.Enum.TryParse(value, ignoreCase: true, out TEnum parsed) && System.Enum.IsDefined(parsed)
 				? parsed
 				: throw new FormatException($"not a valid {typeof(TEnum).Name}");
 

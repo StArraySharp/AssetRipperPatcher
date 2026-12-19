@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    预处理插件的公开契约。刻意做成一个没有依赖的独立工程：
+    插件作者只需要引用这个小 DLL，不必引用整个 AssetRipperPatcher（以及它背后
+    的 AssetRipper / Harmony / Photino 等一大串依赖）。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Description>Plugin contract for preprocessing (decrypting) game resources before AssetRipper reads them.</Description>
+  </PropertyGroup>
+
+</Project>

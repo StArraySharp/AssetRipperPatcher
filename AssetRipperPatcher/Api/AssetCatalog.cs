@@ -50,13 +50,15 @@ internal static class AssetCatalog
 				{
 					// 预先拼好小写搜索串，避免每次查询都做字符串拼接。
 					string searchText = string.Concat(
+						asset.PathID.ToString(System.Globalization.CultureInfo.InvariantCulture),
+						'',
 						asset.GetBestName(),
 						'\u001f',
 						asset.ClassName,
 						'\u001f',
 						asset.Collection.Name,
 						'\u001f',
-						asset.OriginalPath ?? string.Empty).ToLowerInvariant();
+						asset.OriginalPath ?? asset.OverridePath ?? string.Empty).Replace('\\', '/').ToLowerInvariant();
 					entries.Add(new AssetEntry(asset, searchText));
 				}
 				entries.Sort(static (a, b) => string.CompareOrdinal(a.Asset.ClassName, b.Asset.ClassName));
@@ -92,8 +94,10 @@ internal static class AssetCatalog
 
 		if (!string.IsNullOrWhiteSpace(search))
 		{
-			string[] terms = search.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-			query = query.Where(e => terms.All(t => e.SearchText.Contains(t.ToLowerInvariant(), StringComparison.Ordinal)));
+			string[] terms = search.Replace('\\', '/').Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+			query = query.Where(e => terms.All(t => t.StartsWith("id:", StringComparison.OrdinalIgnoreCase)
+				? long.TryParse(t.AsSpan(3), out long id) && e.Asset.PathID == id
+				: e.SearchText.Contains(t, StringComparison.OrdinalIgnoreCase)));
 		}
 
 		List<AssetEntry> list = query.ToList();

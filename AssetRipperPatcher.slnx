@@ -31,7 +31,11 @@
     <Project Path="AssetRipper/Source/AssetRipper.Web/AssetRipper.Web.csproj" />
     <Project Path="AssetRipper/Source/AssetRipper.Yaml/AssetRipper.Yaml.csproj" />
   </Folder>
+  <Folder Name="/plugins/">
+    <Project Path="plugins/SampleXorDecrypt/SampleXorDecrypt.csproj" />
+  </Folder>
   <Project Path="AssetRipperPatcher/AssetRipperPatcher.csproj" />
+  <Project Path="AssetRipperPatcher.Preprocessing/AssetRipperPatcher.Preprocessing.csproj" />
   <Project Path="AssetRipperPatcher.Tools/AssetRipperPatcher.Tools.csproj" />
   <Project Path="AssetRipperPatcher.Tests/AssetRipperPatcher.Tests.csproj" />
     <!-- 开发期工具：抓 Unity 官方包、生成 UnityPackageCatalog.Generated.cs。

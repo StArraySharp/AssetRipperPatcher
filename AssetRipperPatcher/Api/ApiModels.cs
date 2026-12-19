@@ -51,7 +51,12 @@ public sealed record AssetRowDto(
 	string? Audio,
 	string? Model,
 	string? Font,
-	string? Video);
+	string? Video,
+	string[] ExportFormats,
+	int CatalogVersion)
+{
+	public string PathIdText => PathId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+}
 
 /// <summary>分页结果。</summary>
 public sealed record PageDto<T>(
@@ -87,7 +92,9 @@ public sealed record SettingDto(
 	string? Description,
 	string Type,
 	string? Value,
-	IReadOnlyList<SettingOptionDto>? Options);
+	IReadOnlyList<SettingOptionDto>? Options,
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Min = null,
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Max = null);
 
 public sealed record SettingsDto(
 	bool ReadOnly,
@@ -138,7 +145,10 @@ public sealed record DialogResultDto(
 // ---- 请求体 ----
 
 public sealed record LoadRequest(string[] Paths);
-public sealed record ExportRequest(string OutputPath, bool CreateSubfolder);
+public sealed record ExportRequest(string OutputPath, bool CreateSubfolder, bool Incremental = false, bool RepairReferences = true);
+public sealed record AssetSelection(string CollectionPath,
+	[property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString)] long PathId);
+public sealed record SelectedExportRequest(string OutputPath, string Format, int CatalogVersion, AssetSelection[] Assets, bool IncludeDependencies = false);
 public sealed record SettingsUpdateRequest(Dictionary<string, string?> Values);
 public sealed record LanguageRequest(string? Language);
 
@@ -163,6 +173,7 @@ public sealed record LanguageRequest(string? Language);
 [JsonSerializable(typeof(IpcResponse))]
 [JsonSerializable(typeof(LoadRequest))]
 [JsonSerializable(typeof(ExportRequest))]
+[JsonSerializable(typeof(SelectedExportRequest))]
 [JsonSerializable(typeof(SettingsUpdateRequest))]
 [JsonSerializable(typeof(LanguageRequest))]
 [JsonSerializable(typeof(bool))]

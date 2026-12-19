@@ -32,6 +32,17 @@ internal static class ApiEndpoints
 		// ---- 资源 ----
 		api.MapGet("/assets", GetAssets);
 		api.MapGet("/assets/detail", GetAssetDetail);
+		api.MapGet("/assets/references", (HttpRequest request) =>
+		{
+			if (!TryGetAsset(request, out var asset) || AssetProbe.Bundle is not { } bundle)
+				return Results.NotFound();
+			bool incoming = request.Query["direction"] == "in";
+			int offset = Math.Max(0, ParseInt(request.Query["offset"], 0));
+			int limit = Math.Clamp(ParseInt(request.Query["limit"], 100), 1, MaxLimit);
+			var refs = DependencyIndex.References(bundle, asset, incoming);
+			var rows = refs.Skip(offset).Take(limit).Select(a => AssetProbe.ToRow(a)).ToArray();
+			return Results.Json(new PageDto<AssetRowDto>(rows, refs.Count, offset, limit));
+		});
 		api.MapGet("/classes", () => Results.Json(
 					AssetCatalog.GetClassHistogram().Select(x => new ClassCountDto(x.ClassName, x.Count)).ToArray()));
 		api.MapGet("/tree", () => Results.Json(AssetCatalog.GetTree().ToArray()));
@@ -69,10 +80,22 @@ internal static class ApiEndpoints
 		// ---- 导入 / 导出 ----
 		api.MapPost("/load", StartLoad);
 		api.MapPost("/export", StartExport);
+		api.MapPost("/assets/export", (SelectedExportRequest body) =>
+		{
+			if (OperationService.Instance.IsBusy) return Results.Conflict(LocalizedText.Get("selection.busy"));
+			if (!GameFileLoader.IsLoaded || body.CatalogVersion != AssetCatalog.Version)
+				return Results.Conflict(LocalizedText.Get("selection.missing"));
+			if (body.Assets is not { Length: > 0 } || body.Assets.Any(x => string.IsNullOrEmpty(x?.CollectionPath))
+				|| string.IsNullOrWhiteSpace(body.Format) || string.IsNullOrWhiteSpace(body.OutputPath)
+				|| !Path.IsPathFullyQualified(body.OutputPath))
+				return Results.BadRequest(LocalizedText.Get("selection.invalid"));
+			return OperationService.Instance.StartSelectedExport(body)
+				? Results.Json(OperationService.Instance.Current)
+				: Results.Conflict(LocalizedText.Get("selection.busy"));
+		});
 		api.MapPost("/reset", () =>
 		{
-			GameFileLoader.Reset();
-			AssetCatalog.Invalidate();
+			if (!OperationService.Instance.TryReset()) return Results.Conflict(LocalizedText.Get("selection.busy"));
 			return Results.NoContent();
 		});
 		api.MapGet("/operation", () => Results.Json(OperationService.Instance.Current));
@@ -184,8 +207,9 @@ internal static class ApiEndpoints
 		if (AssetProbe.HasFont(asset)) previews.Add("font");
 		if (AssetProbe.HasVideo(asset)) previews.Add("video");
 		if (AssetProbe.HasText(asset)) previews.Add("text");
-		if (AssetProbe.GetJson(asset) is not null) previews.Add("json");
-		if (AssetProbe.GetYaml(asset) is not null) previews.Add("yaml");
+		// Avoid serializing large assets twice just to offer the preview tabs.
+		previews.Add("json");
+		previews.Add("yaml");
 
 		return Results.Json(
 			new AssetDetailDto(
@@ -270,7 +294,11 @@ internal static class ApiEndpoints
 			case AssetKind.Audio:
 				{
 					(byte[] Data, string Mime)? result = AssetProbe.GetAudioBytes(asset, request.Query["ext"]);
-					return result is null ? Results.NotFound("音频无法解码。") : Results.Bytes(result.Value.Data, result.Value.Mime);
+					// 必须开 Range：Ogg 的时长靠文件末尾的 granule position 决定，
+					// 不支持 206 时 Chromium 会给出 duration=Infinity，进度条恒为 0 且无法拖动。
+					return result is null
+						? Results.NotFound("音频无法解码。")
+						: Results.Bytes(result.Value.Data, result.Value.Mime, enableRangeProcessing: true);
 				}
 
 			case AssetKind.Model:
@@ -292,7 +320,10 @@ internal static class ApiEndpoints
 			case AssetKind.Video:
 				{
 					(byte[] Data, string Mime)? result = AssetProbe.GetVideoBytes(asset);
-					return result is null ? Results.NotFound("视频无法读取。") : Results.Bytes(result.Value.Data, result.Value.Mime);
+					// 与音频同理：没有 206 时播放器拖不动进度、也读不到时长。
+					return result is null
+						? Results.NotFound("视频无法读取。")
+						: Results.Bytes(result.Value.Data, result.Value.Mime, enableRangeProcessing: true);
 				}
 
 			case AssetKind.Binary:
@@ -363,7 +394,7 @@ internal static class ApiEndpoints
 		{
 			return Results.Conflict(new { error = "已有任务在运行。" });
 		}
-		if (!OperationService.Instance.StartExport(body.OutputPath ?? string.Empty, body.CreateSubfolder, out string? error))
+		if (!OperationService.Instance.StartExport(body.OutputPath ?? string.Empty, body.CreateSubfolder, body.Incremental, body.RepairReferences, out string? error))
 		{
 			return Results.BadRequest(new { error });
 		}

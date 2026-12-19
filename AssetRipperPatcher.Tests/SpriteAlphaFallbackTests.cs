@@ -39,12 +39,13 @@ public class SpriteAlphaFallbackTests
         return pixels;
     }
 
-    private List<List<Vector2>> Build(byte[] pixels)
+    private List<List<Vector2>> Build(byte[] pixels, byte? fixedTolerance = null)
     {
         Rectf rect = new(0.0F, 0.0F, Size, Size);
         return SpriteOutlineRepairPatch.BuildOutlineFromPixels(
             pixels, Size, Size, rect, Vector2.Zero,
-            pixelsToUnits: 1.0F, rectWidth: Size, rectHeight: Size, spriteName: "test");
+            pixelsToUnits: 1.0F, rectWidth: Size, rectHeight: Size, spriteName: "test",
+            fixedTolerance: fixedTolerance);
     }
 
     private int Points(List<List<Vector2>> contours) => contours.Sum(c => c.Count);
@@ -81,6 +82,15 @@ public class SpriteAlphaFallbackTests
         List<List<Vector2>> contours = Build(MakeSoftCircle(24.0F, 60));
         TestContext.Out.WriteLine($"contours={contours.Count} points={Points(contours)}");
         Assert.That(contours, Is.Not.Empty);
+    }
+
+    [Test]
+    public void Fixed_tolerance_does_not_lower_the_cutoff()
+    {
+        byte[] pixels = MakeSoftCircle(24.0F, 200);
+        Assert.That(Build(pixels, fixedTolerance: 200), Is.Empty);
+        Assert.That(Build(pixels, fixedTolerance: 199), Is.Not.Empty);
+        Assert.That(Build(pixels, fixedTolerance: 0), Is.Not.Empty);
     }
 
     [Test]

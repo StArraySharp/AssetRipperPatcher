@@ -52,62 +52,41 @@ internal static class NativePluginsPatch
     {
         try
         {
+            PendingPackages.Clear();
             // 修复 TMP 字体源引用分家（先于原生库复制，无论如何都执行）
             FixTmpFontSourceGuids(outputPath);
 
             string? gameDataPath = gameData.PlatformStructure?.GameDataPath;
-            if (string.IsNullOrEmpty(gameDataPath))
-            {
-                Console.WriteLine("Skip native plugins copy: GameDataPath not found");
-                return;
-            }
-
-            string sourcePlugins = System.IO.Path.Combine(gameDataPath, "Plugins");
-            if (!System.IO.Directory.Exists(sourcePlugins))
-            {
-                Console.WriteLine($"Skip native plugins copy: '{sourcePlugins}' not found");
-                return;
-            }
-
+            string? sourcePlugins = string.IsNullOrEmpty(gameDataPath) ? null : System.IO.Path.Combine(gameDataPath, "Plugins");
             string targetPlugins = System.IO.Path.Combine(outputPath, "ExportedProject", "Assets", "Plugins");
-            System.IO.Directory.CreateDirectory(targetPlugins);
-
-            int count = 0;
-            foreach (string subDirectory in System.IO.Directory.EnumerateDirectories(sourcePlugins))
+            if (!AssetTypeFilterPatch.IsTargeted && sourcePlugins is not null && System.IO.Directory.Exists(sourcePlugins))
             {
-                string name = System.IO.Path.GetFileName(subDirectory);
-                CopyDirectory(subDirectory, System.IO.Path.Combine(targetPlugins, name));
-                count++;
+                CopyDirectory(sourcePlugins, targetPlugins);
+                Console.WriteLine($"Copied native plugins from '{sourcePlugins}' to '{targetPlugins}'");
             }
-            Console.WriteLine($"Copied {count} native plugin folder(s) from '{sourcePlugins}' to '{targetPlugins}'");
 
             // 拷贝只是把字节搬过去。Unity 还需要两件事才能正确导入：
             //   1. 每个插件一个 PluginImporter .meta，否则默认「全平台可用」；
             //   2. 裸 DLL 若其实是 UPM 包产物，换成清单依赖。
             //
-            // 第 2 步必须先知道「哪些程序集真的被脚本引用」：删掉被引用的 DLL 会让
-            // 工程里所有 m_Script 变成 Missing (Mono Script)，而包内程序集的 GUID
-            // 是 Unity 导入时随机生成的，导出阶段无从得知、无法回填。
+            // 默认保留有脚本引用的包程序集。强制移除时记录原 GUID，供导出后的引用修复使用。
             string assetsDirectory = System.IO.Path.Combine(outputPath, "ExportedProject", "Assets");
             HashSet<string> referenced = NativePluginsPostProcess.CollectReferencedAssemblies(gameData);
             Console.WriteLine($"[Plugins] {referenced.Count} assembly(ies) are referenced by scripts");
 
+            Dictionary<string, string> removedGuids = new(StringComparer.OrdinalIgnoreCase);
             (int metas, int removed, int kept) = NativePluginsPostProcess.Run(
-                assetsDirectory, PendingPackages, referenced, AppState.RemovePackagedDlls);
+                assetsDirectory, PendingPackages, referenced, AppState.RemovePackagedDlls, removedGuids);
             Console.WriteLine(
                 $"[Plugins] wrote {metas} importer .meta file(s), " +
                 $"replaced {removed} packaged DLL(s), kept {kept} referenced DLL(s)");
-
-            // 兜底改写：导出阶段 MetaPtrPatch 已经在写 YAML 时改过引用，
-            // 但版本筛选失败、或用户手改过工程时可能留下漏网的裸 DLL 引用。
-            // 只扫描真的被删掉的程序集，不碰其它 DLL。
-            RewriteScriptReferences(assetsDirectory, referenced);
 
             if (PendingPackages.Count > 0)
             {
                 Console.WriteLine($"[Plugins] packages required by removed DLLs: {string.Join(", ", PendingPackages.Keys)}");
                 PackageManifestPatch.AddDependencies(outputPath, PendingPackages);
             }
+            RewriteScriptReferences(assetsDirectory, removedGuids);
         }
         catch (Exception ex)
         {
@@ -122,40 +101,19 @@ internal static class NativePluginsPatch
     /// 「已经写进磁盘、但引用的 GUID 指向不存在资产」的漏网条目——只扫被删掉的程序集，
     /// 所以不会误伤还在原地的 DLL 引用。</para>
     /// </summary>
-    private static void RewriteScriptReferences(string assetsDirectory, HashSet<string> referencedAssemblies)
+    private static void RewriteScriptReferences(string assetsDirectory, Dictionary<string, string> removedGuids)
     {
-        HashSet<string> removed = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string packageName in PendingPackages.Keys)
-        {
-            UnityPackage? package = UnityPackageCatalog.AllPackages
-                .FirstOrDefault(p => string.Equals(p.name, packageName, StringComparison.OrdinalIgnoreCase));
-            if (package is null)
-            {
-                continue;
-            }
-            foreach (AsmDef asmdef in package.asmdefs)
-            {
-                // 只改写「包里确实有源码」的程序集——没有类型的程序集改不了任何东西。
-                if (referencedAssemblies.Contains(asmdef.name) && asmdef.types.Count > 0)
-                {
-                    removed.Add(asmdef.name);
-                }
-            }
-        }
-
-        if (removed.Count == 0)
-        {
-            return;
-        }
-
-        ScriptReferenceRewriter.Result result = ScriptReferenceRewriter.Run(assetsDirectory, removed);
+        if (removedGuids.Count == 0) return;
+        HashSet<string> removed = new(removedGuids.Values, StringComparer.OrdinalIgnoreCase);
+        ScriptReferenceRewriter.Result result = ScriptReferenceRewriter.Run(assetsDirectory, removed, removedGuids);
         Console.WriteLine(
             $"[Plugins] script reference scan: {result.ReferencesRewritten} rewritten, " +
             $"{result.ReferencesUnresolved} unresolved, {result.FilesChanged}/{result.FilesScanned} file(s) touched");
     }
 
-    private static void CopyDirectory(string source, string target)
+    internal static void CopyDirectory(string source, string target)
     {
+        System.IO.Directory.CreateDirectory(target);
         foreach (string file in System.IO.Directory.EnumerateFiles(source))
         {
             string fileName = System.IO.Path.GetFileName(file);

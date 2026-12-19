@@ -29,7 +29,50 @@ internal static class AppState
     /// </summary>
     public static bool StrictOnly;
 
+    /// <summary>
+    /// <c>--shader-asm</c>：在导出 <c>.shader</c> 的同时，把每个编译产物的原始字节也落盘。
+    ///
+    /// <para>DXBC 平台写出补回 RDEF 反射块的二进制（Unity 构建时把 RDEF 剥掉了，
+    /// 缺了它很多工具读不出常量缓冲的名字）；GLSL 平台写出原始文本。文件放在
+    /// 与 shader 同名的 <c>&lt;名字&gt;_asm/</c> 目录下，按平台分组。</para>
+    /// </summary>
     public static bool ShaderAsm;
+
+    /// <summary>
+    /// <c>--shader-asm</c> 是否来自命令行。命令行显式开关优先于持久化设置，
+    /// 否则 GUI 里保存过的 false 会把本次显式请求吞掉。
+    /// </summary>
+    public static bool ShaderAsmFromCommandLine;
+
+    public static bool RebuildAddressables = true;
+    public static bool RebuildAddressablesFromCommandLine;
+    public static bool DeterministicGuid;
+    public static int GuidSeed;
+    public static bool DeterministicGuidFromCommandLine;
+    public static bool GuidSeedFromCommandLine;
+
+    /// <summary>Null keeps the default outline fallback sequence.</summary>
+    public static byte? SpriteAlphaTolerance;
+
+    public static bool SpriteAlphaToleranceFromCommandLine;
+
+    /// <summary>
+    /// 预处理插件总开关。默认开启；只在确实放入了插件时才会产生行为。
+    ///
+    /// <para>插件从程序目录下的 <c>PreprocessorsPlugins</c>（每个子目录一个插件）
+    /// 以及 <c>--preprocessor</c> 指定的路径加载。它们可以在 AssetRipper 读取之前
+    /// 解密资源文件。</para>
+    /// </summary>
+    public static bool PreprocessorsEnabled = true;
+
+    /// <summary>
+    /// <c>--no-preprocessors</c> 或 <c>--preprocessor</c> 是否来自命令行。
+    /// 命令行显式开关优先于持久化设置。
+    /// </summary>
+    public static bool PreprocessorsFromCommandLine;
+
+    /// <summary>命令行 <c>--preprocessor</c> 追加的插件文件/目录。</summary>
+    public static readonly List<string> PreprocessorPaths = [];
 
     /// <summary>
     /// <c>--remove-packaged-dlls</c>：删掉「其实是 UPM 包产物」的裸 DLL。
@@ -39,6 +82,7 @@ internal static class AppState
     /// Unity 导入时随机生成的）。保留 DLL 最多导致 CS0433，是可修复的编译错误。</para>
     /// </summary>
     public static bool RemovePackagedDlls;
+    public static bool RemovePackagedDllsFromCommandLine;
 
     /// <summary>
     /// <c>--web</c>：不用原生窗口，直接把 UI 打到默认浏览器。

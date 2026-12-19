@@ -1,5 +1,8 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using YamlDotNet.RepresentationModel;
 using AssetRipper.Import.Structure.Assembly;
 using AssetRipper.Processing;
 using AssetRipper.SourceGenerated.Classes.ClassID_115;
@@ -28,6 +31,7 @@ internal static partial class NativePluginsPostProcess
             // Standalone
             ["x86"] = new("Standalone", "Win", "x86"),
             ["x86_64"] = new("Standalone", "Win64", "x86_64"),
+            ["ARM64"] = new("Standalone", "Win64", "ARM64"),
             ["x64"] = new("Standalone", "Win64", "x86_64"),
             ["Win"] = new("Standalone", "Win", "AnyCPU"),
             ["Win64"] = new("Standalone", "Win64", "AnyCPU"),
@@ -68,15 +72,18 @@ internal static partial class NativePluginsPostProcess
     /// 强制删除命中映射表的 DLL，**即使它被脚本引用**。
     /// 只在你确认工程不依赖那些脚本时才用。
     /// </param>
+    /// <param name="removedAssemblyGuids">记录已移除程序集在导出工程中的 GUID，供脚本引用修复使用。</param>
     /// <returns>补的 .meta 数量、删掉的 DLL 数量、因被引用而保留的 DLL 数量。</returns>
     public static (int MetasWritten, int DllsRemoved, int DllsKept) Run(
         string assetsDirectory,
         IDictionary<string, string> packages,
         ISet<string>? referencedAssemblies = null,
-        bool removePackagedDlls = false)
+        bool removePackagedDlls = false,
+        IDictionary<string, string>? removedAssemblyGuids = null)
     {
         string pluginsRoot = Path.Combine(assetsDirectory, "Plugins");
-        if (!Directory.Exists(pluginsRoot))
+        string searchRoot = removePackagedDlls ? assetsDirectory : pluginsRoot;
+        if (!Directory.Exists(searchRoot))
         {
             return (0, 0, 0);
         }
@@ -85,72 +92,91 @@ internal static partial class NativePluginsPostProcess
         int removed = 0;
         int kept = 0;
 
-        // 目录 → 平台规则。Plugins 根下的散文件用「Any」，子目录按名字查表。
-        foreach (string file in Directory.EnumerateFiles(pluginsRoot, "*", SearchOption.AllDirectories))
+        var options = new EnumerationOptions
         {
-            string extension = Path.GetExtension(file);
-            if (!PluginExtensions.Contains(extension))
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+        };
+        string pluginPrefix = pluginsRoot + Path.DirectorySeparatorChar;
+        foreach (string file in Directory.EnumerateFiles(searchRoot, "*", options))
+        {
+            string ext = Path.GetExtension(file).ToLowerInvariant();
+            bool inPlugins = file.StartsWith(pluginPrefix, StringComparison.OrdinalIgnoreCase);
+            if (!PluginExtensions.Contains(ext) || (!inPlugins && ext != ".dll")) continue;
+
+            var dll = ext == ".dll" ? InspectDll(file) : default;
+            if (dll.Assembly is { } assembly && ResolvePackage(assembly, packages, removePackagedDlls) is { } package)
             {
-                continue;
-            }
+                if (!packages.ContainsKey(package.Name))
+                    packages[package.Name] = package.Version;
 
-            // 裸 DLL 若其实是某个包的产物：登记包依赖；是否删 DLL 要看有没有脚本引用它。
-            if (extension.Equals(".dll", StringComparison.OrdinalIgnoreCase)
-                            && UnityPackageCatalog.TryResolveAssembly(file, out AsmDef? asmdef)
-                            && UnityPackageCatalog.TryResolvePackage(file, out UnityPackage? firstProvider))
-            {
-                // 同一个程序集可能由多个包提供（Unity.TextMeshPro：独立包 or UGUI 2.0+ 内置）。
-                // 挑错就会同时装上两个包 → CS0433。优先复用本流程已选中的包，
-                // 其次挑「内置了别的包」的聚合包。
-                UnityPackage package = UnityPackageCatalog.ChooseProvider(
-                        file, new HashSet<string>(packages.Keys, StringComparer.OrdinalIgnoreCase), default)
-                    ?? firstProvider!;
-
-                if (!packages.ContainsKey(package.name))
+                bool referenced = referencedAssemblies is null || referencedAssemblies.Contains(assembly);
+                if (referenced && !removePackagedDlls)
                 {
-                    // 注册表里只有实验版时换成可用的稳定版（UGUI 3.0.0-exp.4 → 2.0.0），
-                    // 否则清单里写的版本根本装不上。
-                    packages[package.name] = UnityPackageCatalog.GetManifestVersion(package.version);
-                }
-
-                bool isReferenced = referencedAssemblies is null
-                    || referencedAssemblies.Contains(asmdef.name);
-
-                if (isReferenced && !removePackagedDlls)
-                {
-                    // 保留：删了会让指向它的 m_Script 悬空。
-                    Console.WriteLine(
-                        $"[Plugins] 保留 '{Path.GetFileName(file)}'（包 {package.name}）：" +
-                        $"工程里有脚本引用它，删除会导致 Missing (Mono Script)");
+                    Console.WriteLine($"[Plugins] 保留 '{Path.GetFileName(file)}'（包 {package.Name}），仍有脚本引用");
                     kept++;
                 }
                 else
                 {
-                    Console.WriteLine($"[Plugins] 删除 '{Path.GetFileName(file)}' -> 包 {package.name}" +
-                        (isReferenced ? "（强制：--remove-packaged-dlls）" : "（无脚本引用，安全）"));
-                    File.Delete(file);
-                    // 同目录的 .pdb / .xml 也一并清掉，否则留下孤儿文件。
-                    foreach (string sibling in new[] { ".pdb", ".xml" })
+                    // Capture the actual exported GUID before deleting its sidecar. It can
+                    // differ from the standard assembly hash when a GUID seed is used.
+                    if (removedAssemblyGuids is not null)
+                        removedAssemblyGuids[UnityPackageCatalog.CalculateAssemblyGuid(assembly).ToString()] = assembly;
+                    if (removedAssemblyGuids is not null && File.Exists(file + ".meta"))
                     {
-                        string path = Path.ChangeExtension(file, sibling);
-                        if (File.Exists(path))
-                        {
-                            File.Delete(path);
-                        }
+                        var metaGuid = Regex.Match(File.ReadAllText(file + ".meta"), @"(?m)^guid: ([0-9a-fA-F]{32})\s*$");
+                        if (metaGuid.Success) removedAssemblyGuids[metaGuid.Groups[1].Value] = assembly;
+                    }
+                    Console.WriteLine($"[Plugins] 删除 '{Path.GetFileName(file)}' -> {package.Name}");
+                    File.Delete(file);
+                    File.Delete(file + ".meta");
+                    foreach (string sibling in new[] { Path.ChangeExtension(file, ".pdb"), Path.ChangeExtension(file, ".xml"), file + ".mdb" })
+                    {
+                        File.Delete(sibling);
+                        File.Delete(sibling + ".meta");
                     }
                     removed++;
                     continue;
                 }
             }
 
-            // 其余：补 .meta（已有就跳过，尊重 AssetRipper 自己写的）。
+            // The broad search is only for managed package assemblies.
+            if (!inPlugins) continue;
+            bool native = ext == ".dll" ? !dll.Managed : ext is ".so" or ".dylib" or ".bundle" or ".a";
+            PlatformRule rule = ResolvePlatform(pluginsRoot, file);
+            if (native && rule.Platform == "Standalone")
+            {
+                rule = ext switch
+                {
+                    ".dll" when dll.Cpu is { } cpu => new("Standalone", cpu == "x86" ? "Win" : "Win64", cpu),
+                    ".so" => new("Standalone", "Linux64", rule.Cpu),
+                    ".dylib" or ".bundle" => new("Standalone", "OSXUniversal",
+                        rule.PlatformSub == "OSXUniversal" ? rule.Cpu : "AnyCPU"),
+                    _ => rule,
+                };
+            }
             string metaPath = file + ".meta";
             if (File.Exists(metaPath))
             {
+                if (native)
+                {
+                    string original = File.ReadAllText(metaPath);
+                    string updated = ConfigureNativeImporter(original, rule, ext);
+                    if (updated != original)
+                    {
+                        File.WriteAllText(metaPath, updated, new UTF8Encoding(false));
+                        metas++;
+                    }
+                }
                 continue;
             }
-            PlatformRule rule = ResolvePlatform(pluginsRoot, file);
-            File.WriteAllText(metaPath, BuildPluginMeta(file, rule), new UTF8Encoding(false));
+            string guid = AppState.DeterministicGuid
+                ? Patches.DeterministicGuidPatch.Derive(AppState.GuidSeed, "plugin",
+                    Path.GetRelativePath(pluginsRoot, file).Replace(Path.DirectorySeparatorChar, '/')).ToString()
+                : DeterministicGuid(file);
+            string meta = BuildPluginMeta(guid, rule);
+            File.WriteAllText(metaPath, native ? ConfigureNativeImporter(meta, rule, ext) : meta, new UTF8Encoding(false));
             metas++;
         }
 
@@ -163,6 +189,158 @@ internal static partial class NativePluginsPostProcess
         }
 
         return (metas, removed, kept);
+    }
+
+    internal static (string Name, string Version)? ResolvePackage(string assembly,
+        IDictionary<string, string> packages, bool includeRuntimePackages)
+    {
+        if (UnityPackageCatalog.TryResolvePackage(assembly, out UnityPackage? first))
+        {
+            UnityPackage package = UnityPackageCatalog.ChooseProvider(assembly,
+                new HashSet<string>(packages.Keys, StringComparer.OrdinalIgnoreCase), default) ?? first;
+            return (package.name, UnityPackageCatalog.GetManifestVersion(package.version));
+        }
+        if (!includeRuntimePackages) return null;
+
+        // The script catalog omits some runtime-only packages, precompiled DLLs
+        // and built-in modules. Match exact assembly identities, never a Unity* glob.
+        return assembly switch
+        {
+            "Unity.Burst" or "Unity.Burst.Unsafe" => ("com.unity.burst", "1.8.29"),
+            "Unity.Mathematics" => ("com.unity.mathematics", "1.3.2"),
+            "Unity.InternalAPIEngineBridge.004" => ("com.unity.ugui", "2.0.0"),
+            "Unity.Services.Core" or "Unity.Services.Core.Analytics" or "Unity.Services.Core.Components"
+                or "Unity.Services.Core.Configuration" or "Unity.Services.Core.Device"
+                or "Unity.Services.Core.Environments" or "Unity.Services.Core.Environments.Internal"
+                or "Unity.Services.Core.Internal" or "Unity.Services.Core.Networking"
+                or "Unity.Services.Core.Registration" or "Unity.Services.Core.Scheduler"
+                or "Unity.Services.Core.Telemetry" or "Unity.Services.Core.Threading"
+                => ("com.unity.services.core", "1.18.0"),
+            "UnityEngine.AdaptivePerformanceModule" => ("com.unity.modules.adaptiveperformance", "1.0.0"),
+            "UnityEngine.HierarchyModule" => ("com.unity.modules.hierarchy", "1.0.0"),
+            "UnityEngine.HierarchyCoreModule" => ("com.unity.modules.hierarchycore", "1.0.0"),
+            "UnityEngine.PhysicsBackendPhysXModule" => ("com.unity.modules.physics", "1.0.0"),
+            "UnityEngine.VectorGraphicsModule" => ("com.unity.modules.vectorgraphics", "1.0.0"),
+            _ => null,
+        };
+    }
+
+    private static (bool Managed, string? Cpu, string? Assembly) InspectDll(string file)
+    {
+        try
+        {
+            using FileStream stream = File.OpenRead(file);
+            using PEReader reader = new(stream);
+            if (reader.HasMetadata)
+            {
+                MetadataReader metadata = reader.GetMetadataReader();
+                return (true, null, metadata.IsAssembly ? metadata.GetString(metadata.GetAssemblyDefinition().Name) : null);
+            }
+            return (false, reader.PEHeaders.CoffHeader.Machine switch
+            {
+                Machine.Amd64 => "x86_64",
+                Machine.Arm64 => "ARM64",
+                Machine.I386 => "x86",
+                _ => null,
+            }, null);
+        }
+        catch (BadImageFormatException)
+        {
+            return default;
+        }
+    }
+
+    // Unity serializes platformData as pairs in v2 and as a mapping in v3.
+    private static string ConfigureNativeImporter(string text, PlatformRule rule, string extension)
+    {
+        var yaml = new YamlStream();
+        // Unity writes the Any platform with an implicit empty key. YamlDotNet's
+        // representation model requires that empty key to be quoted.
+        string normalized = Regex.Replace(text, @"(?m)^(\s*):(?=\s)", "$1'':");
+        yaml.Load(new StringReader(normalized));
+        var root = (YamlMappingNode)yaml.Documents.Single().RootNode;
+        if (!root.Children.TryGetValue("PluginImporter", out var node))
+        {
+            node = new YamlMappingNode { { "serializedVersion", "2" } };
+            root.Add("PluginImporter", node);
+        }
+        var importer = (YamlMappingNode)node;
+        if (!importer.Children.TryGetValue("platformData", out var platforms))
+        {
+            platforms = importer.Children.TryGetValue("serializedVersion", out var version) && version.ToString() == "3"
+                ? new YamlMappingNode() : new YamlSequenceNode();
+            importer.Add("platformData", platforms);
+        }
+        YamlMappingNode any;
+        YamlMappingNode editor;
+        if (platforms is YamlMappingNode mapping)
+        {
+            any = GetMap(mapping, "Any");
+            editor = GetMap(mapping, "Editor");
+        }
+        else
+        {
+            var sequence = (YamlSequenceNode)platforms;
+            any = GetPlatform(sequence, "", "Any");
+            editor = GetPlatform(sequence, "Editor", "Editor");
+        }
+        string? editorOS = rule.Platform is "Android" or "iPhone" ? null : extension switch
+        {
+            ".dll" => "Windows",
+            ".so" => "Linux",
+            ".dylib" or ".bundle" => "OSX",
+            _ => null,
+        };
+        bool enabled = editorOS != null;
+        GetMap(any, "settings").Children["Exclude Editor"] = new YamlScalarNode(enabled ? "0" : "1");
+        if (!any.Children.ContainsKey("enabled")) any.Children["enabled"] = new YamlScalarNode("0");
+        editor.Children["enabled"] = new YamlScalarNode(enabled ? "1" : "0");
+        var settings = GetMap(editor, "settings");
+        if (enabled)
+        {
+            settings.Children["OS"] = new YamlScalarNode(editorOS);
+            settings.Children["CPU"] = new YamlScalarNode(rule.Cpu);
+            settings.Children["DefaultValueInitialized"] = new YamlScalarNode("true");
+        }
+
+        // Older exports labelled ARM64 DLLs as x86_64, colliding with their x64 siblings.
+        if (extension == ".dll" && rule.PlatformSub == "Win64" && rule.Cpu == "ARM64")
+        {
+            var win64 = platforms is YamlMappingNode map
+                ? GetMap(map, "Win64")
+                : GetPlatform((YamlSequenceNode)platforms, "Standalone", "Win64");
+            if (!win64.Children.ContainsKey("enabled")) win64.Children["enabled"] = new YamlScalarNode("1");
+            GetMap(win64, "settings").Children["CPU"] = new YamlScalarNode(rule.Cpu);
+        }
+        using StringWriter output = new();
+        yaml.Save(output, assignAnchors: false);
+        return output.ToString();
+
+        static YamlMappingNode GetMap(YamlMappingNode parent, string key)
+        {
+            if (parent.Children.TryGetValue(key, out var value) && value is YamlMappingNode map)
+                return map;
+            var created = new YamlMappingNode();
+            parent.Children[key] = created;
+            return created;
+        }
+
+        static YamlMappingNode GetPlatform(YamlSequenceNode sequence, string key, string value)
+        {
+            foreach (YamlMappingNode entry in sequence)
+            {
+                var first = GetMap(entry, "first");
+                if (first.Children.TryGetValue(key, out var name) && ((YamlScalarNode)name).Value == value)
+                    return GetMap(entry, "second");
+            }
+            var second = new YamlMappingNode();
+            sequence.Add(new YamlMappingNode
+            {
+                { "first", new YamlMappingNode { { key, value } } },
+                { "second", second },
+            });
+            return second;
+        }
     }
 
     /// <summary>
@@ -229,9 +407,8 @@ internal static partial class NativePluginsPostProcess
     /// 结构照 Unity 自己写的（<c>fileFormatVersion: 2</c> + <c>PluginImporter</c> 段），
     /// GUID 由文件相对路径确定性生成，保证重复导出得到同一份工程。
     /// </summary>
-    private static string BuildPluginMeta(string file, PlatformRule rule)
+    private static string BuildPluginMeta(string guid, PlatformRule rule)
     {
-        string guid = DeterministicGuid(file);
         StringBuilder sb = new();
         sb.AppendLine("fileFormatVersion: 2");
         sb.AppendLine($"guid: {guid}");
@@ -248,7 +425,7 @@ internal static partial class NativePluginsPostProcess
         sb.AppendLine("  platformData:");
         // 先关掉「Any」，再打开具体平台——Unity 的 .meta 就是这个顺序。
         sb.AppendLine("  - first:");
-        sb.AppendLine("      : Any");
+        sb.AppendLine("      '': Any");
         sb.AppendLine("    second:");
         sb.AppendLine("      enabled: 0");
         sb.AppendLine("      settings: {}");

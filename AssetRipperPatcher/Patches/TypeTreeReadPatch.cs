@@ -1,5 +1,6 @@
 using System.Reflection;
 using AssetRipper.Assets;
+using AssetRipper.Assets.Cloning;
 using AssetRipper.Import.AssetCreation;
 using AssetRipper.Import.Logging;
 using AssetRipper.Import.Structure.Assembly.Serializable;
@@ -84,6 +85,8 @@ internal static class TypeTreeReadPatch
         try
         {
             fields.Read(ref reader, instance.Collection.Version, flags, resolver!);
+            // The original method still needs to read and convert the object.
+            reader.Position = start;
             return true;
         }
         catch (Exception original)
@@ -94,7 +97,11 @@ internal static class TypeTreeReadPatch
             {
                 reader.Position = start;
                 int limit = reader.Length;
-                (int read, int skipped) = ReadLeniently(fields, ref reader, instance, resolver, limit);
+                bool thermalLayout = !editor && instance.IsPlayerSettings
+                    && TryReadThermalLayout(fields, reader, instance, resolver!);
+                (int read, int skipped) = thermalLayout
+                    ? (fields.Fields.Length, 0)
+                    : ReadLeniently(fields, ref reader, instance, resolver, limit);
 
                 if (read == 0)
                 {
@@ -105,6 +112,22 @@ internal static class TypeTreeReadPatch
                     // 回退：让上游照常抛它自己的异常并给出原来的日志。
                     reader.Position = start;
                     return true;
+                }
+
+                // Skipping DoubleTypeTreeObject.ReadRelease also skips its ConvertFields call.
+                SerializableStructure target = editor ? instance.ReleaseFields : instance.EditorFields;
+                if (!ReferenceEquals(fields, target))
+                {
+                    if (instance.IsPlayerSettings && !thermalLayout && skipped > 0)
+                    {
+                        // A byte-by-byte retry may have lost alignment. Never export arbitrary
+                        // platform flags, pointers or version strings from that retry.
+                        foreach (string key in new[] { "companyName", "productName" })
+                            if (fields.ContainsField(key) && target.ContainsField(key))
+                                target[key].AsString = fields[key].AsString;
+                    }
+                    else
+                        target.CopyValues(fields, new PPtrConverter(instance.Collection, instance.Collection));
                 }
 
                 // 走到末尾：剩下的字节是旧类型树解释不了的残留，
@@ -131,6 +154,50 @@ internal static class TypeTreeReadPatch
                 t_lenient = false;
             }
         }
+    }
+
+    // Some Unity 6 patch releases added iOS thermal throttling before
+    // disableDepthAndStencilBuffers without updating the bundled TPK.
+    private static bool TryReadThermalLayout(SerializableStructure structure, EndianSpanReader reader,
+        TypeTreeObject owner, ITypeResolver resolver)
+    {
+        if (owner.Collection.Version.Major != 6000 || structure.ContainsField("adjustIOSFPSUsingThermalState"))
+            return false;
+        var values = new SerializableValue[structure.Fields.Length];
+        bool inserted = false;
+        try
+        {
+            for (int i = 0; i < values.Length; i++)
+            {
+                var field = structure.Type.Fields[i];
+                if (field.Name == "disableDepthAndStencilBuffers")
+                {
+                    if (!TrySkipThermalSettings(ref reader)) return false;
+                    inserted = true;
+                }
+                values[i].Read(ref reader, owner.Collection.Version, owner.Collection.Flags,
+                    structure.Depth, field, resolver);
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or OverflowException)
+        {
+            return false;
+        }
+        if (!inserted || reader.Length - reader.Position is not (0 or 4)) return false;
+        values.CopyTo(structure.Fields, 0);
+        return true;
+    }
+
+    internal static bool TrySkipThermalSettings(ref EndianSpanReader reader)
+    {
+        EndianSpanReader probe = reader;
+        if (probe.Length - probe.Position < 12 || probe.ReadByte() > 1) return false;
+        probe.Align();
+        int serious = probe.ReadInt32();
+        int critical = probe.ReadInt32();
+        if (serious is < 1 or > 240 || critical < 1 || critical > serious) return false;
+        reader.Position = probe.Position;
+        return true;
     }
 
     /// <summary>

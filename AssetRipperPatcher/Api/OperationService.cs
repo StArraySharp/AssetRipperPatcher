@@ -20,6 +20,7 @@ internal sealed partial class OperationService : ILogger
 
 	private readonly object _lock = new();
 	private OperationDto? _current;
+	private string[] _sources = [];
 	private CancellationTokenSource? _cts;
 
 	[GeneratedRegex(@"\((\d+)/(\d+)\)", RegexOptions.CultureInvariant)]
@@ -40,6 +41,18 @@ internal sealed partial class OperationService : ILogger
 	}
 
 	public bool IsBusy => Current is { State: "running" };
+
+	public bool TryReset()
+	{
+		lock (_lock)
+		{
+			if (_current is { State: "running" }) return false;
+			GameFileLoader.Reset();
+			_sources = [];
+			AssetCatalog.Invalidate();
+			return true;
+		}
+	}
 
 	/// <summary>启动导入。返回 false 表示已有任务在跑。</summary>
 	public bool StartLoad(string[] paths, out string? error)
@@ -62,13 +75,19 @@ internal sealed partial class OperationService : ILogger
 		return Start("load", "正在导入", () =>
 		{
 			GameFileLoader.Headless = false;
-			GameFileLoader.LoadAndProcess(paths);
 			AssetCatalog.Invalidate();
+			try
+			{
+				GameFileLoader.LoadAndProcess(paths);
+				_sources = paths.Select(Path.GetFullPath).ToArray();
+				Patches.MetaPtrPatch.ExportVersion = GameFileLoader.GameBundle.GetMaxUnityVersion();
+			}
+			finally { AssetCatalog.Invalidate(); }
 			return null;
 		});
 	}
 
-	public bool StartExport(string outputPath, bool createSubfolder, out string? error)
+	public bool StartExport(string outputPath, bool createSubfolder, bool incremental, bool repairReferences, out string? error)
 	{
 		error = null;
 		if (string.IsNullOrWhiteSpace(outputPath))
@@ -86,7 +105,33 @@ internal sealed partial class OperationService : ILogger
 			? Path.Combine(outputPath, $"AssetRipper_export_{DateTime.Now:yyyyMMdd_HHmmss}")
 			: outputPath;
 
-		return Start("export", "正在导出", () => { GameFileLoader.ExportUnityProject(target).GetAwaiter().GetResult(); return target; });
+		foreach (string source in _sources)
+			if (!Program.ValidateOutputDirectory(source, target, out error)) return false;
+		return Start("export", "正在导出", () =>
+		{
+			ProjectOutput.Run(target, incremental, repairReferences, ProjectOutput.ExportLoaded);
+			return target;
+		});
+	}
+
+	public bool StartSelectedExport(SelectedExportRequest request)
+	{
+		return Start("selection", LocalizedText.Get("selection.export"), () =>
+		{
+			if (request.CatalogVersion != AssetCatalog.Version)
+				throw new InvalidOperationException(LocalizedText.Get("selection.missing"));
+			if (request.Format == "project")
+				foreach (string source in _sources)
+					if (!Program.ValidateOutputDirectory(source, request.OutputPath, out var error))
+						throw new IOException(error);
+			return SelectedAssetExporter.Export(request, (done, total) =>
+			{
+				lock (_lock)
+				{
+					_current = _current! with { Percent = 100.0 * done / total, Message = $"{done}/{total}" };
+				}
+			});
+		});
 	}
 
 	private bool Start(string kind, string title, Func<string?> body)

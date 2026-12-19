@@ -178,10 +178,10 @@ internal static class CanonicalSymbol
     }
 
     /// <summary>类型的全名（namespace + 嵌套链 + Name），无 `N、无实参。</summary>
-    public static string FullName(ITypeSymbol type)
+    public static string FullName(INamedTypeSymbol type)
     {
         StringBuilder sb = new();
-        string ns = NamespaceOf((INamedTypeSymbol)type);
+        string ns = NamespaceOf(type);
         if (ns.Length > 0)
         {
             sb.Append(ns);

@@ -5,6 +5,7 @@
         <TargetFramework>net10.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
         <Version>1.0.3</Version>
                 <AssemblyVersion>1.0.3.0</AssemblyVersion>
@@ -15,6 +16,8 @@
 
     <ItemGroup>
       <PackageReference Include="AssetRipper.Primitives" Version="3.2.0" />
+      <PackageReference Include="FreeTypeSharp" Version="3.1.0" />
+      <PackageReference Include="YamlDotNet" Version="16.3.0" />
       <PackageReference Include="DXDecompiler-ly" Version="0.0.1" />
       <PackageReference Include="Lib.Harmony" Version="2.4.2" />
       <!-- Sprite 轮廓生成的三角化：libtess2 的 C# 移植（MIT），对应 Unity 原版的外部依赖 libtess2。 -->
@@ -50,6 +53,15 @@
         <Content Include="Plugins\**\*" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
+    <!-- PreprocessorsPlugins/ is the drop-in root for runtime decryption plugins.
+         One subdirectory = one plugin, e.g. xxxGameXORDecrypt/xxxGameXORDecrypt.dll.
+         Only the README lives in source control; users copy plugin folders into the
+         output folder.  The folder is copied so it exists next to the executable. -->
+    <ItemGroup>
+        <None Remove="PreprocessorsPlugins\**" />
+        <Content Include="PreprocessorsPlugins\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+
         <!-- 新 Web UI 的前端资源（HTML/CSS/JS + 打包好的 Fluent 组件）。
              必须进输出目录，否则发布后的 exe 找不到界面。
              TargetPath 把 WebUi\wwwroot\** 平铺成输出里的 wwwroot\**（LinkBase 对 Content 不生效）。 -->
@@ -74,10 +86,20 @@
             </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="Addressables/RebuildAddressables.cs.txt" LogicalName="AddressablesRebuilder.cs" WithCulture="false" />
+        <EmbeddedResource Include="Fonts\Shaders\*" LogicalName="TmpShaders.%(Filename)%(Extension)" />
+        <EmbeddedResource Include="..\docs\licenses\LICENSE-TMP-Shaders.txt" LogicalName="TmpShaderLicense" />
+        <None Include="..\docs\licenses\*.txt" Link="licenses\%(Filename)%(Extension)"
+              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+
+    <ItemGroup>
       <ProjectReference Include="..\AssetRipper\Source\AssetRipper.GUI.Web\AssetRipper.GUI.Web.csproj" />
+      <!-- 预处理插件的公开契约。插件作者只引用这个小 DLL。 -->
+      <ProjectReference Include="..\AssetRipperPatcher.Preprocessing\AssetRipperPatcher.Preprocessing.csproj" />
       <!-- The decompiler library, referenced so the patcher can call it in-process
                  instead of spawning ShaderRipper.exe and reading files back.
-                 ShaderRipper is a git submodule pinned to tag v1.2.4. -->
+                 ShaderRipper is a git submodule pinned to commit 60b3c98 (after v1.2.6). -->
             <ProjectReference Include="..\ShaderRipper\src\ShaderRipper\ShaderRipper.csproj" />
     </ItemGroup>
 

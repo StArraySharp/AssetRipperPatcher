@@ -42,7 +42,7 @@ public sealed class PatchMethodAttribute : Attribute
     public const int UnsetPriority = int.MinValue;
 
     /// <summary>
-    /// Harmony 优先级，数值越大越先执行。<b>同一目标 + 同一 PatchType 上有多个补丁时必须显式声明</b>，
+    /// Harmony 优先级，数值越大越先执行。<b>同一目标 + 同一 PatchType 上有多个补丁时必须显式声明不同的有效优先级</b>，
     /// 否则执行顺序取决于 <c>assembly.GetTypes()</c> 的返回次序（不保证稳定）。
     /// 未声明时沿用 Harmony 默认值 <c>Priority.Normal</c>。
     /// </summary>

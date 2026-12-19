@@ -15,7 +15,7 @@ namespace AssetRipperPatcher.Tools;
 /// - HRP002 OverrideIndex 越界（消息列出全部候选签名）
 /// - HRP003 补丁方法签名与 Harmony 注入规则冲突
 /// - HRP004 目标为 public → 可用 nameof 绑定（Info）
-/// - HRP005 同目标同 PatchType 挂多个补丁却未显式声明 Priority
+/// - HRP005 同目标同 PatchType 的多个补丁未显式声明不同的有效 Priority
 /// - HRP011 访问器目标不存在 / 种类不符
 /// - HRP012 访问器泛型实参与成员实际类型不符
 /// </summary>
@@ -80,33 +80,27 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
 
     // ---------- 实参提取 ----------
 
-    private static (ITypeSymbol? TargetType, string? MemberName, int OverrideIndex, int PatchType) GetAttributeArguments(SyntaxNodeAnalysisContext context, SemanticModel semanticModel, AttributeSyntax attrSyntax)
+    private const int UnsetPriority = int.MinValue;
+    private const int HarmonyNormalPriority = 400;
+
+    private static (ITypeSymbol? TargetType, string? MemberName, int OverrideIndex, int PatchType, int Priority) GetAttributeArguments(SemanticModel semanticModel, AttributeSyntax attrSyntax)
     {
         ITypeSymbol? targetType = null;
         string? memberName = null;
         int overrideIndex = 0;
         int patchType = (int)PatchTypeKind.Postfix;
 
-        SeparatedSyntaxList<AttributeArgumentSyntax> arguments = attrSyntax.ArgumentList?.Arguments ?? default;
-        var positional = arguments.Where(a => a.NameEquals is null).ToList();
-
-        if (positional.Count >= 1 && positional[0].Expression is TypeOfExpressionSyntax typeOf)
+        int priority = UnsetPriority;
+        targetType = GetTargetType(semanticModel, attrSyntax);
+        if (GetConstructorArgument(semanticModel, attrSyntax, 1) is { } memberNameExpression)
         {
-            targetType = semanticModel.GetTypeInfo(typeOf.Type).Type;
-        }
-        if (positional.Count >= 2)
-        {
-            // 第二个位置实参有两种写法：字面量 `"Export"` 与 `nameof(ExportHandler.Export)`。
-            // 两者在语义上都是编译期字符串常量，GetConstantValue 都能解析。
-            // 早期实现只认 LiteralExpressionSyntax —— 全库绑定改成 nameof 之后分析器
-            // 取不到名字就直接 return，一条诊断都不报（看起来像「分析器没装」）。
-            Optional<object?> nameConstant = semanticModel.GetConstantValue(positional[1].Expression);
+            Optional<object?> nameConstant = semanticModel.GetConstantValue(memberNameExpression);
             if (nameConstant.HasValue && nameConstant.Value is string name)
             {
                 memberName = name;
             }
         }
-        foreach (AttributeArgumentSyntax argument in arguments)
+        foreach (AttributeArgumentSyntax argument in attrSyntax.ArgumentList?.Arguments ?? default)
         {
             if (argument.NameEquals?.Name is IdentifierNameSyntax identifier)
             {
@@ -121,27 +115,48 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
                     {
                         patchType = value;
                     }
+                    else if (identifier.Identifier.ValueText == "Priority")
+                    {
+                        priority = value;
+                    }
                 }
             }
         }
-        return (targetType, memberName, overrideIndex, patchType);
+        return (targetType, memberName, overrideIndex, patchType, priority);
     }
 
-    private static Location? GetStringArgumentLocation(AttributeSyntax attrSyntax)
+    internal static ITypeSymbol? GetTargetType(SemanticModel semanticModel, AttributeSyntax attrSyntax) =>
+        GetConstructorArgument(semanticModel, attrSyntax, 0) is TypeOfExpressionSyntax typeOf
+            ? semanticModel.GetTypeInfo(typeOf.Type).Type : null;
+
+    private static ExpressionSyntax? GetConstructorArgument(SemanticModel semanticModel, AttributeSyntax attrSyntax, int ordinal)
     {
-        AttributeArgumentSyntax? argument = (attrSyntax.ArgumentList?.Arguments ?? default)
-            .Where(a => a.NameEquals is null)
-            .Skip(1)
-            .FirstOrDefault();
-        return argument?.Expression.GetLocation();
+        int position = 0;
+        foreach (AttributeArgumentSyntax argument in attrSyntax.ArgumentList?.Arguments ?? default)
+        {
+            if (argument.NameEquals is not null)
+            {
+                continue;
+            }
+            if (argument.NameColon is null ? position == ordinal
+                : semanticModel.GetSymbolInfo(attrSyntax).Symbol is IMethodSymbol constructor
+                    && ordinal < constructor.Parameters.Length
+                    && argument.NameColon.Name.Identifier.ValueText == constructor.Parameters[ordinal].Name)
+            {
+                ExpressionSyntax expression = argument.Expression;
+                while (expression is ParenthesizedExpressionSyntax parenthesized)
+                {
+                    expression = parenthesized.Expression;
+                }
+                return expression;
+            }
+            position++;
+        }
+        return null;
     }
 
-    /// <summary>第二个位置实参是否已写成 <c>nameof(...)</c>（用于抑制 HRP004）。</summary>
-    private static bool IsNameOfBinding(AttributeSyntax attrSyntax) =>
-        (attrSyntax.ArgumentList?.Arguments ?? default)
-            .Where(a => a.NameEquals is null)
-            .Skip(1)
-            .FirstOrDefault()?.Expression is InvocationExpressionSyntax invocation
+    private static bool IsNameOfBinding(ExpressionSyntax? expression) =>
+        expression is InvocationExpressionSyntax invocation
         && invocation.Expression is IdentifierNameSyntax identifier
         && identifier.Identifier.ValueText == "nameof";
 
@@ -152,66 +167,9 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
             .FirstOrDefault();
 
     /// <summary>
-    /// 取出 <see cref="PatchMethodAttribute"/> 的两个位置实参（目标类型 / 成员名）。
-    /// 只用于 HRP005 的跨文件分组，解析不出来的条目直接跳过（其余诊断各自报过）。
-    /// </summary>
-    private static bool TryGetPatchTarget(AttributeSyntax attrSyntax, SemanticModel semanticModel,
-        out ITypeSymbol? targetType, out string? memberName, out int overrideIndex, out int patchType, out bool hasPriority)
-    {
-        targetType = null;
-        memberName = null;
-        overrideIndex = 0;
-        patchType = (int)PatchTypeKind.Postfix;
-        hasPriority = false;
-
-        SeparatedSyntaxList<AttributeArgumentSyntax> arguments = attrSyntax.ArgumentList?.Arguments ?? default;
-        var positional = arguments.Where(a => a.NameEquals is null).ToList();
-        if (positional.Count < 2 || positional[0].Expression is not TypeOfExpressionSyntax typeOf)
-        {
-            return false;
-        }
-        targetType = semanticModel.GetTypeInfo(typeOf.Type).Type;
-        if (targetType is null || targetType is IErrorTypeSymbol)
-        {
-            return false;
-        }
-        Optional<object?> nameConstant = semanticModel.GetConstantValue(positional[1].Expression);
-        if (!nameConstant.HasValue || nameConstant.Value is not string name)
-        {
-            return false;
-        }
-        memberName = name;
-
-        foreach (AttributeArgumentSyntax argument in arguments)
-        {
-            if (argument.NameEquals?.Name is not IdentifierNameSyntax identifier)
-            {
-                continue;
-            }
-            Optional<object?> constant = semanticModel.GetConstantValue(argument.Expression);
-            switch (identifier.Identifier.ValueText)
-            {
-                case "Priority":
-                    hasPriority = true;
-                    break;
-                case "PatchType" when constant.HasValue && constant.Value is int typeValue:
-                    patchType = typeValue;
-                    break;
-                // 必须和 AnalyzePatchMethod 一样解析 OverrideIndex，否则这里会把
-                // OverrideIndex = 1 当成 0，把两个不同重载误判成「同一目标」。
-                case "OverrideIndex" when constant.HasValue && constant.Value is int indexValue:
-                    overrideIndex = indexValue;
-                    break;
-            }
-        }
-        return true;
-    }
-
-    /// <summary>
     /// HRP005：同一目标 + 同一 PatchType 上挂了多个补丁时，执行顺序取决于 Harmony 的
-    /// <c>priority</c>；未声明 priority 就会退化成「注册顺序」，而注册顺序来自
-    /// <c>assembly.GetTypes()</c>，本就不保证稳定。这里要求这种组合下每个补丁都显式写
-    /// <c>Priority = ...</c>，否则报错。
+    /// <c>priority</c>；相同优先级会退化成「注册顺序」，而注册顺序来自
+    /// <c>assembly.GetTypes()</c>，本就不保证稳定。每个补丁都必须显式声明不同的有效优先级。
     ///
     /// 现实案例：<c>SpriteOutlineRepairPatch.RepairOutlines</c> 与
     /// <c>SpriteSingleModePatch.FixSpriteSheetCoordinates</c> 都是
@@ -221,8 +179,7 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
     {
         // 先按语法树收集：CompilationAnalysisContext 拿不到 SyntaxNodeAnalysisContext，
         // 影子语义模型要走承影视图的 GetSemanticModel(tree)。
-        var entries = new List<(AttributeSyntax Syntax, ITypeSymbol TargetType, string MemberName,
-            int OverrideIndex, int PatchType, bool HasPriority)>();
+        var resolved = new List<(AttributeSyntax Syntax, IMethodSymbol Target, int PatchType, int Priority)>();
 
         foreach (SyntaxTree tree in context.Compilation.SyntaxTrees)
         {
@@ -235,66 +192,66 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
                 {
                     continue;
                 }
-                if (TryGetPatchTarget(attrSyntax, semanticModel,
-                    out ITypeSymbol? targetType, out string? memberName, out int overrideIndex,
-                    out int patchType, out bool hasPriority))
+                var (targetType, memberName, overrideIndex, patchType, priority) =
+                    GetAttributeArguments(semanticModel, attrSyntax);
+                if (targetType is null || targetType is IErrorTypeSymbol || memberName is null)
                 {
-                    entries.Add((attrSyntax, targetType!, memberName!, overrideIndex, patchType, hasPriority));
+                    continue;
                 }
+
+                List<IMethodSymbol> candidates = CanonicalSymbol.CollectCandidates(targetType, memberName);
+                if (overrideIndex < 0 || overrideIndex >= candidates.Count)
+                {
+                    continue;
+                }
+                resolved.Add((attrSyntax, CanonicalSymbol.Sort(candidates)[overrideIndex], patchType, priority));
             }
         }
 
-        // 解析成真正被补丁的那个重载：同类型的 (method, overrideIndex) 才能分组，
-        // 否则「AddSprites 的两个不同重载」会被误判成同一目标。
-        var resolved = new List<(AttributeSyntax Syntax, IMethodSymbol Target, int PatchType, bool HasPriority)>();
-        foreach (var entry in entries)
-        {
-            List<IMethodSymbol> candidates = CanonicalSymbol.CollectCandidates(entry.TargetType, entry.MemberName);
-            if (entry.OverrideIndex < 0 || entry.OverrideIndex >= candidates.Count)
-            {
-                continue; // HRP002 已经报过
-            }
-            resolved.Add((entry.Syntax, CanonicalSymbol.Sort(candidates)[entry.OverrideIndex],
-                entry.PatchType, entry.HasPriority));
-        }
-
-        foreach (var group in resolved.GroupBy(r => (Target: r.Target, Kind: r.PatchType)))
+        foreach (var group in resolved.GroupBy(r => r.Target, SymbolEqualityComparer.Default)
+            .SelectMany(g => g.GroupBy(r => r.PatchType)))
         {
             int count = group.Count();
             if (count < 2)
             {
                 continue;
             }
-            List<(AttributeSyntax Syntax, IMethodSymbol Target, int PatchType, bool HasPriority)> missing =
-                group.Where(r => !r.HasPriority).ToList();
-            if (missing.Count == 0)
+            var conflicts = group.GroupBy(r => EffectivePriority(r.Priority))
+                .Where(g => g.Count() > 1 || g.Any(r => r.Priority == UnsetPriority))
+                .SelectMany(g => g)
+                .ToList();
+            if (conflicts.Count == 0)
             {
                 continue;
             }
 
             string members = string.Join(", ", group.Select(r =>
                 $"{r.Syntax.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Identifier.ValueText ?? "?"}" +
-                (r.HasPriority ? " (已声明)" : " (未声明)")));
-            string targetSignature = CanonicalSymbol.Describe(group.Key.Target);
-            foreach (var item in missing)
+                (r.Priority != UnsetPriority ? $" (Priority={r.Priority})" : " (Priority 未声明)")));
+            string targetSignature = CanonicalSymbol.Describe(group.First().Target);
+            foreach (var item in conflicts)
             {
                 context.ReportDiagnostic(Diagnostic.Create(
                     Diagnostics.HRP005,
                     item.Syntax.GetLocation(),
                     targetSignature,
-                    group.Key.Kind,
+                    group.Key,
                     count,
                     members));
             }
         }
     }
 
+    // Harmony 的 Patch 构造器把 -1 视为默认优先级。
+    private static int EffectivePriority(int priority) =>
+        priority == UnsetPriority || priority == -1 ? HarmonyNormalPriority : priority;
+
     // ---------- PatchMethod ----------
 
     private static void AnalyzePatchMethod(SyntaxNodeAnalysisContext context, SemanticModel semanticModel, AttributeSyntax attrSyntax)
     {
-        (ITypeSymbol? targetType, string? methodName, int overrideIndex, int patchTypeValue) =
-            GetAttributeArguments(context, semanticModel, attrSyntax);
+        var (targetType, methodName, overrideIndex, patchTypeValue, _) =
+            GetAttributeArguments(semanticModel, attrSyntax);
 
         if (targetType is null || targetType is IErrorTypeSymbol || methodName is null)
         {
@@ -302,7 +259,8 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         }
         var patchType = (PatchTypeKind)patchTypeValue;
 
-        Location stringLocation = GetStringArgumentLocation(attrSyntax) ?? attrSyntax.GetLocation();
+        ExpressionSyntax? methodNameExpression = GetConstructorArgument(semanticModel, attrSyntax, 1);
+        Location stringLocation = methodNameExpression?.GetLocation() ?? attrSyntax.GetLocation();
         Location indexLocation = GetNamedArgumentLocation(attrSyntax, "OverrideIndex") ?? attrSyntax.GetLocation();
 
         List<IMethodSymbol> candidates = CanonicalSymbol.CollectCandidates(targetType, methodName);
@@ -324,7 +282,7 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         IMethodSymbol target = CanonicalSymbol.Sort(candidates)[overrideIndex];
 
         // HRP004：目标存在且为 public → 可用 nameof 绑定（构造函数/私有成员 nameof 不了）
-        if (methodName != ".ctor" && !IsNameOfBinding(attrSyntax) && target.DeclaredAccessibility == Accessibility.Public)
+        if (methodName != ".ctor" && !IsNameOfBinding(methodNameExpression) && target.DeclaredAccessibility == Accessibility.Public)
         {
             Report(context, Diagnostics.HRP004, stringLocation, targetType.Name, methodName);
         }
@@ -466,10 +424,10 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
             else if (IsIndexParameterName(name, out int index))
             {
                 // __0..__N：按索引引用目标参数
-                if (index >= target.Parameters.Length)
+                if (index < 0 || index >= target.Parameters.Length)
                 {
                     Report(context, Diagnostics.HRP003, parameterLocation,
-                        $"__{index} 超出目标参数数 {target.Parameters.Length}", DescribeTargetForMessage(target));
+                        $"{name} 超出目标参数数 {target.Parameters.Length}", DescribeTargetForMessage(target));
                 }
                 else
                 {
@@ -544,7 +502,10 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         {
             return false;
         }
-        index = int.Parse(digits);
+        if (!int.TryParse(digits, out index))
+        {
+            index = -1;
+        }
         return true;
     }
 
@@ -622,8 +583,8 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
 
     private static void AnalyzeAccessor(SyntaxNodeAnalysisContext context, SemanticModel semanticModel, AttributeSyntax attrSyntax, AccessorKind kind)
     {
-        (ITypeSymbol? targetType, string? memberName, int overrideIndex, _) =
-            GetAttributeArguments(context, semanticModel, attrSyntax);
+        var (targetType, memberName, overrideIndex, _, _) =
+            GetAttributeArguments(semanticModel, attrSyntax);
 
         if (targetType is null || targetType is IErrorTypeSymbol || memberName is null)
         {
@@ -644,13 +605,14 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
             return;
         }
         Location fieldIdentifierLocation = declarator.Identifier.GetLocation();
-        Location stringLocation = GetStringArgumentLocation(attrSyntax) ?? attrSyntax.GetLocation();
+        Location stringLocation = GetConstructorArgument(semanticModel, attrSyntax, 1)?.GetLocation() ?? attrSyntax.GetLocation();
 
         // HRP011：目标存在性 + 种类
         ISymbol? member;
         if (kind == AccessorKind.Method)
         {
             List<IMethodSymbol> candidates = CanonicalSymbol.CollectCandidates(targetType, memberName);
+            candidates.RemoveAll(method => method.MethodKind == MethodKind.Constructor);
             if (candidates.Count == 0)
             {
                 Report(context, Diagnostics.HRP011, stringLocation,
@@ -670,15 +632,13 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         }
         else
         {
-            member = FindInChain(targetType, memberName,
-                kind == AccessorKind.Field ? (ISymbol s) => s is IFieldSymbol : (ISymbol s) => s is IPropertySymbol);
-            if (member is null)
+            // 与 AccessBinder 一致：先按名称找到最近的声明，再检查其种类。
+            member = FindInChain(targetType, memberName);
+            if (member is null || (kind == AccessorKind.Field ? member is not IFieldSymbol : member is not IPropertySymbol))
             {
-                // 区分「完全没有」与「种类不符」
-                ISymbol? anyMember = FindInChain(targetType, memberName, _ => true);
-                string message = anyMember is null
+                string message = member is null
                     ? $"{targetType.Name} 链上不存在名为 \"{memberName}\" 的成员"
-                    : $"{targetType.Name}.{memberName} 是 {KindName(anyMember)}，不是{KindNameOf(kind)}";
+                    : $"{targetType.Name}.{memberName} 是 {KindName(member)}，不是{KindNameOf(kind)}";
                 Report(context, Diagnostics.HRP011, stringLocation, message);
                 return;
             }
@@ -747,7 +707,7 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         compilation.ClassifyCommonConversion(from, to).IsImplicit;
 
     private static bool IsType(ITypeSymbol type, string fullName) =>
-        CanonicalSymbol.FullName(type) == fullName;
+        type is INamedTypeSymbol named && CanonicalSymbol.FullName(named) == fullName;
 
     private static bool IsTranspilerShape(ITypeSymbol type) =>
         type is INamedTypeSymbol named
@@ -791,11 +751,11 @@ public sealed class PatchAnalyzer : DiagnosticAnalyzer
         return null;
     }
 
-    private static ISymbol? FindInChain(ITypeSymbol owner, string name, Func<ISymbol, bool> predicate)
+    private static ISymbol? FindInChain(ITypeSymbol owner, string name)
     {
         for (ITypeSymbol? type = owner; type is not null; type = type.BaseType)
         {
-            ISymbol? found = type.GetMembers(name).FirstOrDefault(predicate);
+            ISymbol? found = type.GetMembers(name).FirstOrDefault();
             if (found is not null)
             {
                 return found;
@@ -870,9 +830,9 @@ internal static class Diagnostics
 
     public static readonly DiagnosticDescriptor HRP005 = new(
         id: "HRP005",
-        title: "同目标同 PatchType 的多个补丁未显式排序",
-        messageFormat: "{0} 上挂了 {2} 个 PatchType={1} 的补丁，执行顺序取决于 assembly.GetTypes() 的返回次序；"
-            + "每个补丁都必须显式声明 Priority。当前：{3}",
+        title: "同目标同 PatchType 的多个补丁缺少不同的有效优先级",
+        messageFormat: "{0} 上挂了 {2} 个 PatchType={1} 的补丁；每个补丁都必须显式声明不同的有效 Priority，"
+            + "否则顺序可能取决于 assembly.GetTypes() 的返回次序。当前：{3}",
         category: "AssetRipperPatcher.Patching",
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true,

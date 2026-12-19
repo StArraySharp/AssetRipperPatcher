@@ -1,6 +1,7 @@
 using AssetRipper.GUI.Web;
 using AssetRipper.Import.Logging;
 using AssetRipperPatcher.Api;
+using AssetRipperPatcher.Preprocessing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -32,6 +33,8 @@ internal static class WebHost
 
 		LogService.Instance.Attach();
 		OperationService.Instance.Attach();
+		// 自动加载预处理插件：放在日志服务挂上之后，加载结果会出现在界面的日志页。
+		AssetPreprocessorRegistry.EnsureLoaded();
 
 		WebApplication app = BuildApplication();
 		app.Start();

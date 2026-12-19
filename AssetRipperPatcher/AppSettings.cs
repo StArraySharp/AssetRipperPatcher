@@ -55,6 +55,8 @@ internal static class AppSettings
         // 文本资源导出成纯文本文件，方便直接阅读/编辑。
         settings.ExportSettings.TextExportMode = TextExportMode.Txt;
 
+        settings.ProcessingSettings.EnablePrefabOutlining = true;
+
         // 让上面的选择落盘，下次启动仍是同一份配置。
         settings.ExportSettings.SaveSettingsToDisk = true;
     }

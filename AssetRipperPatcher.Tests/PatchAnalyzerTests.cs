@@ -122,6 +122,28 @@ public class PatchAnalyzerTests
         Assert.That(diagnostics, Has.Some.Matches<string>(d => d.StartsWith("HRP011", StringComparison.Ordinal)));
     }
 
+    [Test]
+    public async Task Accessor_lookup_rejects_a_hidden_member_of_the_wrong_kind_and_constructors()
+    {
+        ImmutableArray<Diagnostic> diagnostics = await AnalyzeDiagnosticsAsync("""
+            internal class Derived : Target
+            {
+                public new int Counter { get; set; }
+            }
+
+            internal static class Patches
+            {
+                [AccessField(typeof(Derived), nameof(Derived.Counter))]
+                private static readonly InstanceField<Derived, int> Counter = new();
+
+                [AccessMethod(typeof(Derived), ".ctor")]
+                private static readonly InstanceMethod<Derived, Derived> Constructor = new();
+            }
+            """);
+
+        Assert.That(diagnostics.Select(d => d.Id), Is.EqualTo(new[] { "HRP011", "HRP011" }));
+    }
+
     /// <summary>变异 4：泛型实参比成员实际类型更宽（继承关系）→ HRP012。</summary>
     [Test]
     public async Task Wider_accessor_type_argument_reports_HRP012()
@@ -416,6 +438,82 @@ public class PatchAnalyzerTests
             """);
 
         Assert.That(diagnostics, Has.None.Matches<string>(d => d.StartsWith("HRP005", StringComparison.Ordinal)));
+    }
+
+    [TestCase("500", "500", 2)]
+    [TestCase("-1", "Priority.Normal", 2)]
+    [TestCase("PatchMethodAttribute.UnsetPriority", "500", 1)]
+    public async Task Ambiguous_effective_priorities_report_HRP005(string first, string second, int expected)
+    {
+        ImmutableArray<Diagnostic> diagnostics = await AnalyzeDiagnosticsAsync($$"""
+            internal static class Patches
+            {
+                [PatchMethod(typeof(Target), "OneArg", Priority = {{first}})]
+                public static void First(int a) { }
+
+                [PatchMethod(typeof(Target), "OneArg", Priority = {{second}})]
+                public static void Second(int a) { }
+            }
+            """);
+
+        Assert.That(diagnostics.Select(d => d.Id), Is.EqualTo(Enumerable.Repeat("HRP005", expected)));
+    }
+
+    [Test]
+    public async Task Reordered_named_constructor_arguments_still_analyze_patches_and_accessors()
+    {
+        ImmutableArray<Diagnostic> diagnostics = await AnalyzeDiagnosticsAsync("""
+            internal static class Patches
+            {
+                [PatchMethod(methodName: "OneArg", type: (typeof(Target)))]
+                public static void First(int a) { }
+
+                [PatchMethod(typeof(Target), "OneArg")]
+                public static void Second(int a) { }
+
+                [PatchMethod(methodName: "Missing", type: typeof(Target))]
+                public static void Missing() { }
+
+                [AccessField(fieldName: "count", type: typeof(Target))]
+                private static readonly InstanceField<Target, string> Count = new();
+            }
+            """);
+
+        Assert.That(diagnostics.Select(d => d.Id), Is.EquivalentTo(new[] { "HRP001", "HRP005", "HRP005", "HRP012" }));
+    }
+
+    [Test]
+    public async Task Array_parameters_and_args_do_not_crash_the_analyzer()
+    {
+        ImmutableArray<Diagnostic> diagnostics = await AnalyzeDiagnosticsAsync("""
+            internal class ArrayTarget
+            {
+                private void Process(int[] values) { }
+            }
+
+            internal static class Patches
+            {
+                [PatchMethod(typeof(ArrayTarget), "Process")]
+                public static void Post(ArrayTarget __instance, int[] values, object[] __args) { }
+            }
+            """);
+
+        Assert.That(diagnostics, Is.Empty);
+    }
+
+    [Test]
+    public async Task Unrepresentable_argument_index_reports_HRP003_without_crashing()
+    {
+        ImmutableArray<Diagnostic> diagnostics = await AnalyzeDiagnosticsAsync("""
+            internal static class Patches
+            {
+                [PatchMethod(typeof(Target), "OneArg")]
+                public static void Post(int __2147483648) { }
+            }
+            """);
+
+        Assert.That(diagnostics.Select(d => d.Id), Is.EqualTo(new[] { "HRP003" }));
+        Assert.That(diagnostics.Single().GetMessage(), Does.Contain("__2147483648"));
     }
 
     private async Task<ImmutableArray<Diagnostic>> AnalyzeDiagnosticsAsync(string body)

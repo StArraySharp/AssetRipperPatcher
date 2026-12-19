@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    预处理插件的最小示例。没有自动复制步骤：构建后按 README 手动放进
+    PreprocessorsPlugins/<插件名>/ 即可。真实游戏插件请复制这个目录作为模板。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>SampleXorDecrypt</AssemblyName>
+    <RootNamespace>SampleXorDecrypt</RootNamespace>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\AssetRipperPatcher.Preprocessing\AssetRipperPatcher.Preprocessing.csproj" />
+  </ItemGroup>
+
+</Project>

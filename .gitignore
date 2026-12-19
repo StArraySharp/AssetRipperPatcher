@@ -50,6 +50,14 @@ AssetRipper/Source/*/obj/
 AssetRipperPatcher/bin/
 AssetRipperPatcher/obj/
 
+AssetRipperPatcher/PreprocessorsPlugins/**/*.dll
+AssetRipperPatcher/PreprocessorsPlugins/**/*.pdb
+AssetRipperPatcher/PreprocessorsPlugins/*.dll
+AssetRipperPatcher/PreprocessorsPlugins/*.pdb
+
+/plugins/*
+!/plugins/SampleXorDecrypt/
+
 publish
 # Local sandbox projects (not part of the build)
 .ignores/

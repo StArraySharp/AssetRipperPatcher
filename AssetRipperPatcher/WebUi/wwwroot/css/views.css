@@ -728,7 +728,8 @@ body.is-resizing {
 }
 /* 下拉选择：settings 里的 enum 控件用原生 select（Fluent 的 fluent-dropdown 需要
    option 子元素并且交互较重，设置页用原生 select 更稳、也更好键盘操作）。 */
-.settings__select {
+.settings__select,
+.settings__number {
     min-width: 260px;
     padding: 6px 10px;
     border-radius: 4px;
@@ -739,12 +740,14 @@ body.is-resizing {
     font-size: 13px;
 }
 
-.settings__select:focus-visible {
+.settings__select:focus-visible,
+.settings__number:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
 }
 
-.settings__select:disabled {
+.settings__select:disabled,
+.settings__number:disabled {
     opacity: 0.55;
     cursor: not-allowed;
 }
@@ -805,6 +808,92 @@ body.is-resizing {
     font-size: 13px;
     line-height: 1.6;
     color: var(--colorNeutralForeground2, #d0d0d0);
+}
+
+.reference-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+}
+
+.reference-toolbar button, .reference-link {
+    background: transparent;
+    color: inherit;
+    border: 0;
+    border-radius: 4px;
+    cursor: pointer;
+    font: inherit;
+    padding: 7px 10px;
+}
+
+.reference-link {
+    display: block;
+    text-align: left;
+    width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.reference-link small { display: block; opacity: 0.72; }
+.reference-link:hover, .reference-toolbar button:hover { background: var(--colorNeutralBackground1Hover, #333); }
+.reference-toolbar .is-active { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+
+.selection-actions:not([hidden]), .selection-target {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+#clear-selection {
+    font-size: 18px;
+    background: transparent;
+    color: inherit;
+    border: 0;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#clear-selection:hover { background: var(--colorNeutralBackground1Hover, #333); }
+
+.selection-dialog {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    width: min(394px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
+    color: inherit;
+    overflow: auto;
+}
+
+.selection-dialog::backdrop { background: rgb(0 0 0 / 16%); }
+
+.selection-dialog label {
+    display: block;
+    font-size: 13px;
+    margin-top: 12px;
+}
+
+.selection-dialog .settings__select {
+    width: 100%;
+    min-width: 0;
+    height: 32px;
+    margin-top: 5px;
+}
+
+.selection-target fluent-button { margin-top: 5px; flex: none; }
+
+#selection-names {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--accent);
+    margin: -6px 0 14px;
+}
+
+.selection-help {
+    margin: 10px 0 0;
+    font-size: 12px;
+    color: var(--colorNeutralForeground3, #aaa);
 }
 
 .dialog--confirm {
@@ -1130,6 +1219,7 @@ body.is-resizing {
     }
 
     .settings__select,
+    .settings__number,
     .settings__control fluent-text-input {
         min-width: 0;
         width: 100%;

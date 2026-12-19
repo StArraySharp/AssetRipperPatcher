@@ -53,6 +53,7 @@ internal static class AssetProbe
 	public static AssetRowDto ToRow(IUnityObjectBase asset, bool includePreviewInfo = true)
 	{
 		(int? width, int? height) = GetDimensions(asset);
+		var formats = SelectedAssetExporter.Formats(asset);
 		return new AssetRowDto(
 			PathId: asset.PathID,
 			ClassId: asset.ClassID,
@@ -65,11 +66,13 @@ internal static class AssetProbe
 			SizeBytes: GetSize(asset),
 			Width: width,
 			Height: height,
-			Preview: includePreviewInfo && HasImage(asset) ? "image" : null,
-			Audio: includePreviewInfo && HasAudio(asset) ? "audio" : null,
-			Model: includePreviewInfo && HasModel(asset) ? "model" : null,
-			Font: includePreviewInfo && HasFont(asset) ? "font" : null,
-			Video: includePreviewInfo && HasVideo(asset) ? "video" : null);
+			Preview: includePreviewInfo && formats.Contains("png") ? "image" : null,
+			Audio: includePreviewInfo && formats.Contains("audio") ? "audio" : null,
+			Model: includePreviewInfo && formats.Contains("glb") ? "model" : null,
+			Font: includePreviewInfo && formats.Contains("font") ? "font" : null,
+			Video: includePreviewInfo && formats.Contains("video") ? "video" : null,
+			ExportFormats: formats,
+			CatalogVersion: AssetCatalog.Version);
 	}
 
 	public static IEnumerable<IUnityObjectBase> EnumerateAssets()
@@ -239,11 +242,7 @@ internal static class AssetProbe
 			}
 			if (extension is "ogg" && preferredExtension is "wav")
 			{
-				byte[] wav = AudioConverter.OggToWav(data);
-				if (wav.Length > 0)
-				{
-					return (wav, "audio/wav");
-				}
+				return (DecodeVorbisToWav(data), "audio/wav");
 			}
 			return (data, $"audio/{extension}");
 		}
@@ -252,6 +251,23 @@ internal static class AssetProbe
 			Logger.Warning(LogCategory.General, $"Audio decode failed for '{asset.GetBestName()}': {ex.Message}");
 			return null;
 		}
+	}
+
+	// NAudio.Vorbis 1.5 implements an older NAudio.Core interface. Decode directly
+	// with NVorbis and write interleaved PCM using the source rate and channel count.
+	private static byte[] DecodeVorbisToWav(byte[] data)
+	{
+		using var reader = new NVorbis.VorbisReader(new MemoryStream(data, writable: false), true);
+		using var output = new MemoryStream();
+		var format = new NAudio.Wave.WaveFormat(reader.SampleRate, 16, reader.Channels);
+		using (var writer = new NAudio.Wave.WaveFileWriter(output, format))
+		{
+			float[] samples = new float[4096 * reader.Channels];
+			int count;
+			while ((count = reader.ReadSamples(samples, 0, samples.Length)) > 0)
+				writer.WriteSamples(samples, 0, count);
+		}
+		return output.ToArray();
 	}
 
 	public static byte[]? GetModelBytes(IUnityObjectBase asset)
@@ -380,7 +396,7 @@ internal static class AssetProbe
 		};
 	}
 
-	public static string? GetJson(IUnityObjectBase asset)
+	public static string? GetJson(IUnityObjectBase asset, bool strict = false)
 	{
 		try
 		{
@@ -388,13 +404,13 @@ internal static class AssetProbe
 			asset.WalkStandard(new DefaultJsonWalker(writer));
 			return writer.ToString();
 		}
-		catch (Exception ex)
+		catch (Exception ex) when (!strict)
 		{
 			return ex.ToString();
 		}
 	}
 
-	public static string? GetYaml(IUnityObjectBase asset)
+	public static string? GetYaml(IUnityObjectBase asset, bool strict = false)
 	{
 		try
 		{
@@ -406,7 +422,7 @@ internal static class AssetProbe
 			yamlWriter.WriteTail(writer);
 			return writer.ToString();
 		}
-		catch (Exception ex)
+		catch (Exception ex) when (!strict)
 		{
 			return ex.ToString();
 		}
@@ -414,7 +430,7 @@ internal static class AssetProbe
 
 	#endregion
 
-	private static bool TryGetFontData(IFont font, out byte[] data, out string? extension, out string? mimeType)
+	internal static bool TryGetFontData(IFont font, out byte[] data, out string? extension, out string? mimeType)
 	{
 		data = font.FontData;
 		if (data is { Length: >= 4 })

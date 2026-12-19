@@ -11,7 +11,8 @@ namespace AssetRipperPatcher.Patches;
 /// AssetRipper 导出的 Font 资源（ClassID 128）若 m_FontData 为空（游戏运行时用系统字体动态渲染），
 /// 其 m_Texture / m_DefaultMaterial 引用的是运行时才生成的字体图集，在导出工程中并不存在，
 /// Unity 加载时报 "Font texture for dynamic font X is missing. Please reimport the Font."
-/// 修复：把这两个悬空引用置为 {fileID: 0}，让 Unity 按 m_FontNames（如 Times New Roman）动态渲染。
+/// <see cref="SystemFontExportPatch"/> 在创建导出集合前补入可解析的系统字体文件。
+/// 此后处理为仍缺少源字体的资源清理悬空图集引用。
 /// </summary>
 internal static partial class LegacyFontPatch
 {

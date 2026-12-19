@@ -86,7 +86,7 @@ public static class PatchRegistrar
     /// 同一目标 + 同一 <see cref="PatchType"/> 上挂了多个补丁时，执行顺序完全由 Harmony 的
     /// <c>priority</c> 决定（priority 相同时才退回到注册顺序）。而注册顺序来自
     /// <c>assembly.GetTypes()</c>，本就不保证稳定。所以这种组合下**必须**每个补丁都显式声明
-    /// <see cref="PatchMethodAttribute.Priority"/>，否则这里直接报错。
+    /// 不同的有效 <see cref="PatchMethodAttribute.Priority"/>，否则这里直接报错。
     /// </summary>
     /// <param name="reports">待检查的补丁解析结果（解析失败的条目会被忽略）。</param>
     /// <param name="errorFactory">把错误消息包装成目标异常类型（注册期抛绑定异常、测试期抛断言）。</param>
@@ -95,7 +95,9 @@ public static class PatchRegistrar
         IEnumerable<IGrouping<(MethodBase Target, PatchType Kind), PatchReport>> ambiguous = reports
             .Where(static r => r.Error is null && r.Target is not null)
             .GroupBy(static r => (r.Target!, r.Attr.PatchType))
-            .Where(static g => g.Count() > 1 && g.Any(static r => !r.Attr.HasPriority));
+            .Where(static g => g.Count() > 1 && (g.Any(static r => !r.Attr.HasPriority)
+                || g.GroupBy(static r => r.Attr.Priority == -1 ? Priority.Normal : r.Attr.Priority)
+                    .Any(static priorities => priorities.Count() > 1)));
 
         foreach (IGrouping<(MethodBase Target, PatchType Kind), PatchReport> group in ambiguous)
         {
@@ -104,7 +106,7 @@ public static class PatchRegistrar
                 (r.Attr.HasPriority ? $" (Priority={r.Attr.Priority})" : " (Priority 未声明)")));
             throw errorFactory(
                 $"{DescribeTarget(group.Key.Target)} 上有 {group.Count()} 个 {group.Key.Kind} 补丁，" +
-                $"执行顺序取决于 assembly.GetTypes() 的返回次序——每个补丁都必须显式声明 [PatchMethod(..., Priority = ...)]：" +
+                $"每个补丁都必须显式声明不同的有效 Priority，否则顺序可能取决于 assembly.GetTypes() 的返回次序：" +
                 $"\n  {members}");
         }
     }

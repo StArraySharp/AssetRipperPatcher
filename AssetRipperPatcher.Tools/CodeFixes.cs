@@ -142,17 +142,8 @@ public sealed class PatchCodeFixProvider : CodeFixProvider
     /// 注意：<c>GetTypeInfo(attributeSyntax)</c> 给的是注解类型本身（PatchMethodAttribute），
     /// 不是目标类型——必须走 typeof 表达式。
     /// </summary>
-    private static ITypeSymbol? GetTargetType(SemanticModel semanticModel, AttributeSyntax attribute)
-    {
-        AttributeArgumentSyntax? target = (attribute.ArgumentList?.Arguments ?? default)
-            .FirstOrDefault(a => a.NameEquals is null);
-        if (target?.Expression is not TypeOfExpressionSyntax typeOfExpression)
-        {
-            return null;
-        }
-        ITypeSymbol? type = semanticModel.GetTypeInfo(typeOfExpression.Type).Type;
-        return type is null || type is IErrorTypeSymbol ? null : type;
-    }
+    private static ITypeSymbol? GetTargetType(SemanticModel semanticModel, AttributeSyntax attribute) =>
+        PatchAnalyzer.GetTargetType(semanticModel, attribute) is { } type && type is not IErrorTypeSymbol ? type : null;
 
     /// <summary>快速修复也必须看全量元数据（目标多是 private），与分析器同一个影子视图。</summary>
     private static async Task<SemanticModel> GetShadowModelAsync(Document document, System.Threading.CancellationToken token)

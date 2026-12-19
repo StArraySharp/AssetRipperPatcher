@@ -51,7 +51,9 @@ internal static partial class ScriptReferenceRewriter
     /// 已经被换成包的**程序集名**（不含扩展名）。只有指向这些程序集的引用才会被改写——
     /// 其它程序集的 DLL 还在原地，引用是有效的，不能动。
     /// </param>
-    public static Result Run(string assetsDirectory, ISet<string> replacedAssemblies)
+    /// <param name="exportedGuids">原 DLL 的 .meta GUID 到程序集名称的映射。</param>
+    public static Result Run(string assetsDirectory, ISet<string> replacedAssemblies,
+        IReadOnlyDictionary<string, string>? exportedGuids = null)
     {
         if (replacedAssemblies.Count == 0 || !Directory.Exists(assetsDirectory))
         {
@@ -63,6 +65,12 @@ internal static partial class ScriptReferenceRewriter
         foreach (string assembly in replacedAssemblies)
         {
             assemblyByGuid[UnityPackageCatalog.CalculateAssemblyGuid(assembly).ToString()] = assembly;
+        }
+
+        if (exportedGuids is not null)
+        {
+            foreach (var (guid, assembly) in exportedGuids)
+                if (replacedAssemblies.Contains(assembly)) assemblyByGuid[guid] = assembly;
         }
 
         // (程序集, fileID) → 包内 GUID。fileID 是 MD4(ns+name) 的前 4 字节。

@@ -1,4 +1,5 @@
 using AssetRipperPatcher;
+using AssetRipperPatcher.Patches;
 using NUnit.Framework;
 
 namespace AssetRipperPatcher.Tests;
@@ -38,7 +39,10 @@ public class NativePluginsPostProcessTests : IDisposable
     {
         string full = Path.Combine(_root, "Assets", "Plugins", relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        File.WriteAllBytes(full, [0x4D, 0x5A]); // "MZ" 头，内容无所谓
+        if (Path.GetFileName(full) == "Newtonsoft.Json.dll")
+            File.Copy(typeof(Newtonsoft.Json.JsonConvert).Assembly.Location, full);
+        else
+            File.WriteAllBytes(full, [0x4D, 0x5A]);
         return full;
     }
 
@@ -50,6 +54,21 @@ public class NativePluginsPostProcessTests : IDisposable
         new(names, StringComparer.OrdinalIgnoreCase);
 
     // ---------- .meta 生成 ----------
+
+    [Test]
+    public void Copies_plugin_files_into_new_nested_directories()
+    {
+        string source = Path.Combine(_root, "Source");
+        string relative = Path.Combine("resources", "locales", "sample.pak");
+        string sourceFile = Path.Combine(source, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourceFile)!);
+        File.WriteAllText(sourceFile, "plugin resource");
+
+        string target = Path.Combine(AssetsDir, "Plugins");
+        NativePluginsPatch.CopyDirectory(source, target);
+
+        Assert.That(Read(Path.Combine(target, relative)), Is.EqualTo("plugin resource"));
+    }
 
     [Test]
     public void Writes_meta_for_native_library_and_platform_is_from_folder()
@@ -85,9 +104,8 @@ public class NativePluginsPostProcessTests : IDisposable
         Assert.That(meta, Does.Contain("Android"));
     }
 
-    /// <summary>AssetRipper 已经写了 .meta 的插件不能被覆盖。</summary>
     [Test]
-    public void Existing_meta_is_left_alone()
+    public void Existing_native_meta_preserves_guid_and_enables_editor()
     {
         string dll = PluginFile(Path.Combine("x86_64", "bar.dll"));
         string metaPath = dll + ".meta";
@@ -96,8 +114,176 @@ public class NativePluginsPostProcessTests : IDisposable
 
         (int metas, _, _) = NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>());
 
-        Assert.That(metas, Is.EqualTo(0));
-        Assert.That(Read(metaPath), Is.EqualTo(original));
+        Assert.That(metas, Is.EqualTo(1));
+        Assert.That(Read(metaPath), Does.Contain("0123456789abcdef0123456789abcdef"));
+        Assert.That(Read(metaPath), Does.Contain("Exclude Editor: 0"));
+        Assert.That(NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>()).MetasWritten, Is.Zero);
+    }
+
+    [TestCase("x86_64/native.dll", "Windows", "x86_64")]
+    [TestCase("ARM64/native.dll", "Windows", "ARM64")]
+    [TestCase("Linux64/libnative.so", "Linux", "x86_64")]
+    [TestCase("Mac/libnative.dylib", "OSX", "AnyCPU")]
+    public void New_desktop_plugins_enable_only_matching_editor(string path, string os, string cpu)
+    {
+        string plugin = PluginFile(path);
+        NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>());
+        var yaml = new YamlDotNet.RepresentationModel.YamlStream();
+        yaml.Load(new StringReader(Read(plugin + ".meta")));
+        var platforms = yaml.Documents[0].RootNode["PluginImporter"]["platformData"];
+        var editor = platforms[2]["second"];
+        Assert.Multiple(() =>
+        {
+            Assert.That(platforms[0]["second"]["enabled"].ToString(), Is.EqualTo("0"));
+            Assert.That(platforms[0]["second"]["settings"]["Exclude Editor"].ToString(), Is.EqualTo("0"));
+            Assert.That(platforms[2]["first"]["Editor"].ToString(), Is.EqualTo("Editor"));
+            Assert.That(editor["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(editor["settings"]["CPU"].ToString(), Is.EqualTo(cpu));
+            Assert.That(editor["settings"]["OS"].ToString(), Is.EqualTo(os));
+            if (os == "Windows")
+                Assert.That(platforms[1]["second"]["settings"]["CPU"].ToString(), Is.EqualTo(cpu));
+        });
+        Assert.That(NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>()).MetasWritten, Is.Zero);
+    }
+
+    [TestCase("Android/arm64-v8a/libfoo.so")]
+    [TestCase("iOS/libfoo.a")]
+    public void Mobile_plugins_stay_out_of_editor(string path)
+    {
+        string plugin = PluginFile(path);
+        NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>());
+        Assert.That(Read(plugin + ".meta"), Does.Contain("Exclude Editor: 1"));
+    }
+
+    private string UpdateExistingPlugin(string text, string folder = "x86_64")
+    {
+        string path = PluginFile(Path.Combine(folder, "foo.dll")) + ".meta";
+        File.WriteAllText(path, text);
+        NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>());
+        return Read(path);
+    }
+
+    [Test]
+    public void Updates_unity_v2_empty_key_and_keeps_player_configuration()
+    {
+        const string text = """
+            fileFormatVersion: 2
+            guid: 0123456789abcdef0123456789abcdef
+            PluginImporter:
+              serializedVersion: 2
+              platformData:
+              - first:
+                  : Any
+                second:
+                  enabled: 1
+                  settings: {}
+              - first:
+                  Editor: Editor
+                second:
+                  enabled: 0
+                  settings:
+                    OS: AnyOS
+              - first:
+                  Standalone: Win64
+                second:
+                  enabled: 1
+                  settings:
+                    CPU: x86_64
+            """;
+        string updated = UpdateExistingPlugin(text);
+        var yaml = new YamlDotNet.RepresentationModel.YamlStream();
+        yaml.Load(new StringReader(updated));
+        var platforms = yaml.Documents[0].RootNode["PluginImporter"]["platformData"];
+        Assert.Multiple(() =>
+        {
+            Assert.That(platforms[0]["second"]["settings"]["Exclude Editor"].ToString(), Is.EqualTo("0"));
+            Assert.That(platforms[1]["second"]["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(platforms[2]["second"]["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(platforms[2]["second"]["settings"]["CPU"].ToString(), Is.EqualTo("x86_64"));
+            Assert.That(UpdateExistingPlugin(updated), Is.EqualTo(updated));
+        });
+    }
+
+    [Test]
+    public void Updates_v3_editor_block_and_keeps_player_configuration()
+    {
+        const string text = """
+            fileFormatVersion: 2
+            guid: 0123456789abcdef0123456789abcdef
+            PluginImporter:
+              serializedVersion: 3
+              platformData:
+                Any:
+                  enabled: 1
+                  settings:
+                    Exclude Editor: 1
+                    Exclude Win64: 0
+                Editor:
+                  enabled: 0
+                  settings:
+                    OS: AnyOS
+                Win64:
+                  enabled: 1
+                  settings:
+                    CPU: x86_64
+            """;
+        string updated = UpdateExistingPlugin(text);
+        var yaml = new YamlDotNet.RepresentationModel.YamlStream();
+        yaml.Load(new StringReader(updated));
+        var platforms = yaml.Documents[0].RootNode["PluginImporter"]["platformData"];
+        Assert.Multiple(() =>
+        {
+            Assert.That(platforms["Editor"]["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(platforms["Any"]["settings"]["Exclude Editor"].ToString(), Is.EqualTo("0"));
+            Assert.That(platforms["Win64"]["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(platforms["Win64"]["settings"]["CPU"].ToString(), Is.EqualTo("x86_64"));
+        });
+    }
+
+    [Test]
+    public void Migrates_old_arm64_meta_without_changing_guid_or_enabling_any()
+    {
+        const string text = """
+            fileFormatVersion: 2
+            guid: 0123456789abcdef0123456789abcdef
+            PluginImporter:
+              serializedVersion: 3
+              platformData:
+                Any:
+                  enabled: 0
+                  settings: {Exclude Editor: 1}
+                Win64:
+                  enabled: 1
+                  settings: {CPU: x86_64}
+                Editor:
+                  enabled: 0
+                  settings: {}
+            """;
+        string updated = UpdateExistingPlugin(text, "ARM64");
+        var yaml = new YamlDotNet.RepresentationModel.YamlStream();
+        yaml.Load(new StringReader(updated));
+        var platforms = yaml.Documents[0].RootNode["PluginImporter"]["platformData"];
+        Assert.Multiple(() =>
+        {
+            Assert.That(updated, Does.Contain("guid: 0123456789abcdef0123456789abcdef"));
+            Assert.That(platforms["Any"]["enabled"].ToString(), Is.EqualTo("0"));
+            Assert.That(platforms["Editor"]["enabled"].ToString(), Is.EqualTo("1"));
+            Assert.That(platforms["Editor"]["settings"]["OS"].ToString(), Is.EqualTo("Windows"));
+            Assert.That(platforms["Editor"]["settings"]["CPU"].ToString(), Is.EqualTo("ARM64"));
+            Assert.That(platforms["Win64"]["settings"]["CPU"].ToString(), Is.EqualTo("ARM64"));
+            Assert.That(UpdateExistingPlugin(updated, "ARM64"), Is.EqualTo(updated));
+        });
+    }
+
+    [Test]
+    public void Managed_assembly_keeps_existing_editor_settings()
+    {
+        string plugin = PluginFile("Custom.Managed.dll");
+        File.Copy(typeof(NativePluginsPostProcessTests).Assembly.Location, plugin, true);
+        const string original = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\n";
+        File.WriteAllText(plugin + ".meta", original);
+        NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>());
+        Assert.That(File.ReadAllText(plugin + ".meta"), Is.EqualTo(original));
     }
 
     /// <summary>同一路径重复跑必须得到同样的 GUID，否则每次导出都在版本控制里产生伪改动。</summary>
@@ -201,6 +387,93 @@ public class NativePluginsPostProcessTests : IDisposable
         Assert.That(File.Exists(dll), Is.False);
         Assert.That(removed, Is.EqualTo(1));
         Assert.That(kept, Is.EqualTo(0));
+    }
+
+    [Test]
+    public void Removal_uses_managed_identity_across_assets_and_removes_sidecars()
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(AssetsDir, "ThirdParty")).FullName;
+        string dll = Path.Combine(folder, "RenamedPackage.dll");
+        File.Copy(typeof(Newtonsoft.Json.JsonConvert).Assembly.Location, dll);
+        const string guid = "1234567890abcdef1234567890abcdef";
+        File.WriteAllText(dll + ".meta", $"fileFormatVersion: 2\nguid: {guid}\n");
+        foreach (string file in new[] { Path.ChangeExtension(dll, ".pdb"), Path.ChangeExtension(dll, ".xml"), dll + ".mdb" })
+        {
+            File.WriteAllText(file, "data");
+            File.WriteAllText(file + ".meta", "meta");
+        }
+        var guids = new Dictionary<string, string>();
+        var packages = new Dictionary<string, string>();
+        NativePluginsPostProcess.Run(AssetsDir, packages);
+        Assert.That(File.Exists(dll), Is.True);
+        var result = NativePluginsPostProcess.Run(AssetsDir, packages, Referenced("Newtonsoft.Json"), true, guids);
+        Assert.That(result.DllsRemoved, Is.EqualTo(1));
+        Assert.That(guids[guid], Is.EqualTo("Newtonsoft.Json"));
+        Assert.That(packages.ContainsKey("com.unity.nuget.newtonsoft-json"), Is.True);
+        Assert.That(Directory.EnumerateFiles(folder), Is.Empty);
+    }
+
+    [Test]
+    public void Forced_cleanup_preserves_native_and_unrelated_assemblies_even_with_package_filenames()
+    {
+        string native = PluginFile("Unity.Burst.dll");
+        string unrelated = Path.Join(AssetsDir, "Unity.TextMeshPro.dll");
+        File.Copy(typeof(NativePluginsPostProcessTests).Assembly.Location, unrelated);
+        var result = NativePluginsPostProcess.Run(AssetsDir, new Dictionary<string, string>(), removePackagedDlls: true);
+        Assert.That(result.DllsRemoved, Is.Zero);
+        Assert.That(File.Exists(native), Is.True);
+        Assert.That(File.Exists(native + ".meta"), Is.True);
+        Assert.That(File.Exists(unrelated), Is.True);
+        Assert.That(File.Exists(unrelated + ".meta"), Is.False);
+    }
+
+    [TestCase("Unity.Services.Core.Threading", "com.unity.services.core")]
+    [TestCase("Unity.Burst.Unsafe", "com.unity.burst")]
+    [TestCase("Unity.Mathematics", "com.unity.mathematics")]
+    [TestCase("Unity.InternalAPIEngineBridge.004", "com.unity.ugui")]
+    [TestCase("UnityEngine.VectorGraphicsModule", "com.unity.modules.vectorgraphics")]
+    [TestCase("UnityFileDialog", null)]
+    [TestCase("UniTask.TextMeshPro", null)]
+    [TestCase("Unity.Services.Core.Custom", null)]
+    public void Runtime_package_lookup_is_exact_and_opt_in(string name, string? expected)
+    {
+        var packages = new Dictionary<string, string>();
+        Assert.That(NativePluginsPostProcess.ResolvePackage(name, packages, true)?.Name, Is.EqualTo(expected));
+        Assert.That(NativePluginsPostProcess.ResolvePackage(name, packages, false), Is.Null);
+    }
+
+    [Test]
+    public void Script_repair_uses_the_exported_dll_guid()
+    {
+        const string guid = "10101010101010101010101010101010";
+        const string assembly = "Unity.TextMeshPro";
+        var entry = UnityPackageCatalog.ForAssembly(assembly).First(t => t.TypeName == "TMP_FontAsset");
+        long id = UnityPackageCatalog.CalculateScriptFileId(entry.Namespace, entry.TypeName);
+        string asset = Path.Join(AssetsDir, "Font.asset");
+        File.WriteAllText(asset, $"  m_Script: {{fileID: {id}, guid: {guid}, type: 3}}\n");
+        var result = ScriptReferenceRewriter.Run(AssetsDir, Referenced(assembly),
+            new Dictionary<string, string> { [guid] = assembly });
+        Assert.That(result.ReferencesRewritten, Is.EqualTo(1));
+        Assert.That(File.ReadAllText(asset), Does.Contain($"fileID: 11500000, guid: {entry.Guid}"));
+    }
+
+    [TestCase("--remove-packaged-dlls", true)]
+    [TestCase("--no-remove-packaged-dlls", false)]
+    public void Explicit_cleanup_option_overrides_saved_settings(string option, bool enabled)
+    {
+        var before = (AppState.RemovePackagedDlls, AppState.RemovePackagedDllsFromCommandLine);
+        try
+        {
+            AppState.RemovePackagedDlls = !enabled;
+            AppState.RemovePackagedDllsFromCommandLine = false;
+            Assert.That(CommandLineOptions.Apply(["game", option, "export"]), Is.EqualTo(new[] { "game", "export" }));
+            Assert.That(AppState.RemovePackagedDlls, Is.EqualTo(enabled));
+            Assert.That(AppState.RemovePackagedDllsFromCommandLine, Is.True);
+        }
+        finally
+        {
+            (AppState.RemovePackagedDlls, AppState.RemovePackagedDllsFromCommandLine) = before;
+        }
     }
 
     /// <summary>删 DLL 时同名的 .pdb / .xml 也要清掉，否则留下孤儿文件。</summary>
