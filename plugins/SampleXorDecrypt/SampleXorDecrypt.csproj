@@ -5,7 +5,7 @@
     PreprocessorsPlugins/<插件名>/ 即可。真实游戏插件请复制这个目录作为模板。
   -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>SampleXorDecrypt</AssemblyName>

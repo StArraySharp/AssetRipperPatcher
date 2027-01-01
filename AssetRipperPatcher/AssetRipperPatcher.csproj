@@ -2,7 +2,7 @@
 
     <PropertyGroup>
         <OutputType>Exe</OutputType>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFramework>net11.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -17,9 +17,9 @@
     <ItemGroup>
       <PackageReference Include="AssetRipper.Primitives" Version="3.2.0" />
       <PackageReference Include="FreeTypeSharp" Version="3.1.0" />
-      <PackageReference Include="YamlDotNet" Version="16.3.0" />
+      <PackageReference Include="YamlDotNet" Version="18.1.2" />
       <PackageReference Include="DXDecompiler-ly" Version="0.0.1" />
-      <PackageReference Include="Lib.Harmony" Version="2.4.2" />
+      <PackageReference Include="Lib.Harmony" Version="3.0.0-rc.13" />
       <!-- Sprite 轮廓生成的三角化：libtess2 的 C# 移植（MIT），对应 Unity 原版的外部依赖 libtess2。 -->
       <PackageReference Include="LibTessDotNet" Version="1.1.15" />
       <PackageReference Include="NativeFileDialog" Version="1.0.0" />
@@ -103,25 +103,12 @@
             <ProjectReference Include="..\ShaderRipper\src\ShaderRipper\ShaderRipper.csproj" />
     </ItemGroup>
 
-    <!-- Publish the library next to the patcher binary, so a build leaves a
-         drop-in `ShaderRipper.dll` (+ its pdb) in a fixed location that other
-         tooling can copy from.
-
-         Build 和 Publish 各挂一个 target：Publish 不会触发 Build 的 AfterTargets，
-         而 `dotnet publish` 的产物目录是 $(PublishDir) 而不是 $(OutDir)。 -->
-    <PropertyGroup>
-        <ShaderRipperLibDir>$(MSBuildThisFileDirectory)..\ShaderRipper\src\ShaderRipper\bin\$(Configuration)\$(TargetFramework)\</ShaderRipperLibDir>
-    </PropertyGroup>
-
-    <ItemGroup>
-        <ShaderRipperBin Include="$(ShaderRipperLibDir)ShaderRipper.dll" />
-        <ShaderRipperBin Include="$(ShaderRipperLibDir)ShaderRipper.pdb" />
-    </ItemGroup>
-
+    <!-- ShaderRipper targets its own framework. Copy the resolved build output,
+         not a path inferred from the patcher's target framework. -->
     <Target Name="CopyShaderRipperLibrary" AfterTargets="Build">
-        <Copy SourceFiles="@(ShaderRipperBin)" DestinationFolder="$(OutDir)ShaderRipper" SkipUnchangedFiles="true" Condition="Exists('$(ShaderRipperLibDir)ShaderRipper.dll')" />
-        <Warning Text="ShaderRipper.dll not found at $(ShaderRipperLibDir); build that project first." Condition="!Exists('$(ShaderRipperLibDir)ShaderRipper.dll')" />
-        <Message Importance="high" Text="ShaderRipper library -&gt; $(OutDir)ShaderRipper" Condition="Exists('$(ShaderRipperLibDir)ShaderRipper.dll')" />
+        <Copy SourceFiles="$(TargetDir)ShaderRipper.dll" DestinationFolder="$(TargetDir)ShaderRipper" SkipUnchangedFiles="true" />
+        <Copy SourceFiles="$(TargetDir)ShaderRipper.pdb" DestinationFolder="$(TargetDir)ShaderRipper" SkipUnchangedFiles="true"
+              Condition="Exists('$(TargetDir)ShaderRipper.pdb')" />
     </Target>
 
     <!-- No publish-time copy: `dotnet publish` already drops ShaderRipper.dll at the

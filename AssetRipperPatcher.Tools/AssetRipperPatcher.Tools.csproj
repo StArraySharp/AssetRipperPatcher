@@ -19,7 +19,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 必须小于等于宿主 .NET SDK 自带的 Roslyn 版本（net10 SDK 内置 Roslyn 4.x），
+    <!-- 必须小于等于宿主 .NET SDK 自带的 Roslyn 版本，
          升级 .NET SDK 时检查一次（设计文档第 10 节第 5 条）。 -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" PrivateAssets="all" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="4.11.0" PrivateAssets="all" />

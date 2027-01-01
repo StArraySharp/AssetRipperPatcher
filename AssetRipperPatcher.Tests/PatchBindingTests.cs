@@ -51,7 +51,8 @@ public class PatchBindingTests
         foreach (PatchReport report in PatchRegistrar.DescribeAll(PatcherAssembly))
         {
             MethodBase target = report.Target!;
-            HarmonyLib.Patches patches = Harmony.GetPatchInfo(target);
+            HarmonyLib.Patches patches = Harmony.GetPatchInfo(target)
+                ?? throw new AssertionException($"No patches registered for {target}.");
             Assert.That(patches.Owners, Does.Contain(harmony.Id));
             var applied = patches.Prefixes.Concat(patches.Postfixes)
                 .Concat(patches.Finalizers).Concat(patches.Transpilers);
@@ -74,7 +75,7 @@ public class PatchBindingTests
         // 同目标同 kind、未声明 Priority 的两条 → 必须拒绝
         InvalidOperationException ex = Assert.Throws<InvalidOperationException>(
             () => PatchRegistrar.EnsureUnambiguousOrder([sample, sample],
-                message => new InvalidOperationException(message)));
+                message => new InvalidOperationException(message)))!;
         Assert.That(ex.Message, Does.Contain("Priority"));
 
         // 两个都显式声明 Priority 就放行

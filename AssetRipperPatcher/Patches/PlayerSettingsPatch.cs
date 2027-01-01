@@ -9,7 +9,8 @@ using AssetRipper.IO.Files;
 using AssetRipper.Processing;
 using AssetRipperPatcher.Patching;
 using AssetRipperPatcher.Preprocessing;
-using StbImageWriteSharp;
+using StbImageNext;
+using StbImageNext.Encoders;
 
 namespace AssetRipperPatcher.Patches;
 
@@ -149,7 +150,7 @@ internal sealed class PlayerSettingsPatch : IPostExporter
             }
         }
         using MemoryStream output = new();
-        new ImageWriter().WritePng(rgba, size, size, ColorComponents.RedGreenBlueAlpha, output);
+        PngEncoder.EncodeToStream(output, rgba, size, size, ColorComponents.RedGreenBlueAlpha);
         return output.ToArray();
     }
 }

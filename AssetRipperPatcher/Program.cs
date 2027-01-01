@@ -30,7 +30,6 @@ class Program
         // 应用所有补丁：照 [PatchMethod] 注解自动注册（失败即抛，永不静默跳过）
         LocalFeatureNotice.ShowOnce("Shader decompilation", "AssetRipperPatcher");
         PatchRegistrar.RegisterAll(_harmony);
-                PatchRegistrar.RegisterTypeTreeReaders(_harmony);
 
         // 命令行模式：AssetRipperPatcher <游戏路径> <输出路径>，直接导出（触发所有补丁 + 诊断）。
         // 退出码必须反映结果：外面套 `&&` / CI 的脚本只能看到退出码，

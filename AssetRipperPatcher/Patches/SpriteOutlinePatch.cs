@@ -8,6 +8,7 @@ using AssetRipper.Processing;
 using AssetRipper.Processing.Textures;
 using AssetRipper.SourceGenerated.Classes.ClassID_213;
 using AssetRipper.SourceGenerated.Classes.ClassID_28;
+using AssetRipper.SourceGenerated.Classes.ClassID_89;
 using AssetRipper.SourceGenerated.Enums;
 using AssetRipper.SourceGenerated.Extensions;
 using AssetRipper.SourceGenerated.Subclasses.ChannelInfo;
@@ -507,11 +508,16 @@ internal static class SpriteOutlinePatch
             return true;
         }
 
-        if (!TextureConverter.TryConvertToBitmap(texture, out DirectBitmap bitmap) || bitmap.IsEmpty)
+        if (!TextureConverter.TryConvertToBitmap(texture, out DirectBitmap bitmap) || bitmap.IsEmpty
+            || bitmap.Width != texW || bitmap.Height != texH)
         {
             rgba = [];
             return false;
         }
+
+        // AR 2.1 flips each layer independently. Undo only the flip applied by TextureConverter.
+        if (texture is not ICubemap)
+            bitmap.FlipY();
 
         if (bitmap is DirectBitmap<ColorRGBA<byte>, byte> rgbaBitmap)
         {
@@ -539,26 +545,8 @@ internal static class SpriteOutlinePatch
             rgba = (byte[])parameters[1]!;
         }
 
-        // 统一翻转成 Unity 的底部原点（见方法注释）
-        FlipVertically(rgba, texW, texH);
-
         PixelCache.Set(texture, rgba);
         return true;
-    }
-
-    /// <summary>按行原地垂直翻转（RGBA32，每行 texW 个像素）。</summary>
-    private static void FlipVertically(byte[] rgba, int texW, int texH)
-    {
-        int rowBytes = texW * 4;
-        byte[] temp = new byte[rowBytes];
-        for (int top = 0, bottom = texH - 1; top < bottom; top++, bottom--)
-        {
-            int topOffset = top * rowBytes;
-            int bottomOffset = bottom * rowBytes;
-            Buffer.BlockCopy(rgba, topOffset, temp, 0, rowBytes);
-            Buffer.BlockCopy(rgba, bottomOffset, rgba, topOffset, rowBytes);
-            Buffer.BlockCopy(temp, 0, rgba, bottomOffset, rowBytes);
-        }
     }
 
     private static bool ConvertToRgba32<TColor, TChannel>(DirectBitmap bitmap, out byte[] rgba)

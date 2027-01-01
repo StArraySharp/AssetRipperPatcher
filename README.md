@@ -17,8 +17,8 @@ AssetRipper 把 Unity 游戏的资源「搬」成可编辑工程，但它是**�
 | **纯 alpha 纹理** | `Alpha8` 纹理导出成白底透明图，而不是全黑 |
 | **旧版动态字体** | 导出时按字体名查找本机 Windows `.ttf` / `.otf`，通过 `TrueTypeFontImporter` 导出并关联字体引用，找不到源字体时输出日志 |
 | **TMP 字体重建** | 导出阶段用内置 FreeType 从源字体重建字形与 SDF 图集，更新材质引用 |
-| **MonoBehaviour 容错** | 结构不匹配时宽松读取并重试，并对重复日志限流 |
-| **TypeTree 容错** | 没有 C# 类接管的资源（如 `PlayerSettings`）类型树不匹配时逐字段恢复，不再整条作废 |
+| **MonoBehaviour 容错** | 仅对读取失败的普通脚本保留已读字段；带托管引用注册表的结构由 AR 处理，并对重复日志限流 |
+| **TypeTree 容错** | 仅在 AR 读取失败后逐字段恢复。Unity 6 的 `PlayerSettings` 尾部 4 字节由 AR 处理 |
 | **Player Settings** | 兼容 Unity 6 新增的 iOS 温控字段，恢复公司名、产品名和版本号。缺失的名称从 `app.info` 补充，Windows 默认图标从游戏 EXE 提取 |
 | **资源去重** | 合并同名且序列化数据、流式数据及依赖一致的资源，将引用指向保留资源的 GUID 和 fileID |
 | **Addressables 清单与分组** | 从 `StreamingAssets/aa` 下的本地 catalog 导出资源地址、查询键、内部路径和 Bundle 依赖，并生成 Unity 编辑器重建工具 |
@@ -139,6 +139,8 @@ TMP 字体在导出阶段自动重建，FreeType 及其原生库随程序分发�
 
 ## 构建
 
+需要 .NET 11 SDK。
+
 ```bash
 dotnet build AssetRipperPatcher.slnx
 dotnet test  AssetRipperPatcher.slnx
@@ -146,7 +148,7 @@ dotnet test  AssetRipperPatcher.slnx
 
 依赖两个同级目录的仓库（都以 git submodule 引入，克隆后需要 `git submodule update --init --recursive`）：
 
-- `AssetRipper/` —— 上游本体，pin 在 2.0.0
+- `AssetRipper/` —— 上游本体，固定到 2.1.0（`31e76f4cd`）
 - `ShaderRipper/` —— shader 反编译器，固定到 `60b3c98`（基于 `v1.2.6`）
 
 ## 结构

@@ -41,7 +41,7 @@ dotnet build plugins/MyGameXorDecrypt -c Release
 
 ```bash
 AssetRipperPatcher <游戏路径> <输出路径> `
-  --preprocessor plugins/MyGameXorDecrypt/bin/Release/net10.0/MyGameXorDecrypt.dll
+  --preprocessor plugins/MyGameXorDecrypt/bin/Release/net11.0/MyGameXorDecrypt.dll
 ```
 
 ## 游戏身份从哪来

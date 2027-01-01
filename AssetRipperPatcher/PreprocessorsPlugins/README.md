@@ -14,7 +14,7 @@ PreprocessorsPlugins/
     AnotherGameAesDecrypt.dll
 ```
 
-A plugin is a .NET 10 class library that references
+A plugin is a .NET 11 class library that references
 `AssetRipperPatcher.Preprocessing.dll` and contains a public (or internal)
 parameterless class implementing `IAssetPreprocessor` / extending
 `AssetPreprocessor`.

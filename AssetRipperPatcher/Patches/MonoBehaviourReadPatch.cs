@@ -14,8 +14,8 @@ using AssetRipperPatcher.Patching;
 namespace AssetRipperPatcher.Patches;
 
 /// <summary>
-/// MonoBehaviour 读取补丁：标准读取失败后用容错模式重试（缺失字段给默认值），
-/// 容错也失败时写诊断文件，并对读取失败日志按脚本类型限流。
+/// MonoBehaviour 读取补丁：标准读取失败后保留已读的普通脚本字段，
+/// 无法恢复时写诊断文件，并对读取失败日志按脚本类型限流。
 /// </summary>
 internal static class MonoBehaviourReadPatch
 {
@@ -24,24 +24,6 @@ internal static class MonoBehaviourReadPatch
     /// </summary>
     private static readonly string DiagnosticFilePath = System.IO.Path.Combine(AppContext.BaseDirectory, $"MonoBehaviourDiagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
     private static readonly object DiagnosticFileLock = new();
-
-    /// <summary>
-    /// 容错读取开关：开启时 <see cref="SerializableStructure.TryRead"/> 不再因数据不匹配而失败
-    /// （缺失字段保持默认值），并跳过原方法的位置校验。
-    ///
-    /// <para><b>为什么是 ThreadStatic。</b>
-    /// 这是「当前这一次容错重读」的临时状态，不是进程级配置。上游目前是串行读取，
-    /// 但一旦把读取挪进并行（<c>Parallel.For</c> / <c>Task</c>），共享的静态 bool 会让
-    /// 一个线程开启容错后、另一个线程的 <c>TryRead</c> 也跟着跳过位置校验——
-    /// 那是静默的数据损坏，比读取失败更糟。用 ThreadStatic 把作用域钉在调用线程上，
-    /// 顺带保证「谁开的谁关」，不会再出现跨线程泄漏。</para>
-    /// </summary>
-    [ThreadStatic]
-    private static bool t_lenientReadMode;
-
-    /// <summary>防重入：容错重读自身也会走 <c>LoadStructure</c> 的 Postfix。</summary>
-    [ThreadStatic]
-    private static bool t_lenientRetryInProgress;
 
     /// <summary>容错读取的累计统计（供导出结束时的诊断输出）。</summary>
     private static int s_lenientAttempts;
@@ -64,116 +46,29 @@ internal static class MonoBehaviourReadPatch
             return;
         }
         Console.WriteLine(
-            $"[MonoBehaviourRead] lenient retry: attempts={attempts} " +
+            $"[MonoBehaviourRead] partial read: attempts={attempts} " +
             $"recovered={succeeded} failed={failed}");
     }
 
-    /// <summary>
-    /// Harmony Prefix: 容错模式下，SerializableStructure.TryRead 直接调用 Read 并捕获异常
-    /// （接受部分读取，缺失字段保持默认值），并跳过原方法的位置检查。
-    /// 2.0.0 起 Read/TryRead 多了一个必填的 <c>ITypeResolver</c> 参数，
-    /// 由 Harmony 按名匹配透传进来，再原样传给 Read。
-    /// </summary>
-    [PatchMethod(typeof(SerializableStructure), "TryRead", PatchType = PatchType.Prefix)]
-    public static bool TryRead_LenientPrefix(SerializableStructure __instance, ref EndianSpanReader reader,
+    // Keep only fields already decoded by AR. Never reinterpret a managed-reference
+    // registry (including the leading frame in newer files) as ordinary script data.
+    [PatchMethod(typeof(SerializableStructure), nameof(SerializableStructure.TryRead))]
+    public static void KeepPartialRead(SerializableStructure __instance, ref EndianSpanReader reader,
         IMonoBehaviour monoBehaviour, ITypeResolver resolver, ref bool __result)
     {
-        if (!t_lenientReadMode)
-        {
-            return true; // 正常模式，走原方法
-        }
-        try
-        {
-            __instance.Read(ref reader, monoBehaviour.Collection.Version, monoBehaviour.Collection.Flags, resolver);
-        }
-        catch (Exception ex)
-        {
-            // 部分读取：缺失字段保持默认值。异常必须可见——静默吞掉会让
-            // 「容错到底救回来的是什么」永远无从判断。
-            Console.WriteLine(
-                $"[MonoBehaviourRead] lenient read partially failed for " +
-                $"'{monoBehaviour.ScriptP?.GetFullName() ?? "?"}': {ex.GetType().Name}: {ex.Message}");
-        }
-        __result = true; // 容错：不检查 Position != Length
-        return false;    // 跳过原方法
-    }
-
-    /// <summary>
-    /// Harmony Postfix: 标准读取失败后，用容错模式重新读取（尽量读，缺失字段给默认值）。
-    /// </summary>
-    [PatchMethod(typeof(UnloadedStructure), "LoadStructure", PatchType = PatchType.Postfix)]
-    public static void LenientRetryPostfix(UnloadedStructure __instance, ref SerializableStructure? __result)
-    {
-        if (__result is not null || t_lenientRetryInProgress)
-        {
+        if (__result || monoBehaviour.Structure is not UnloadedStructure
+            || __instance.Type.Fields.Any(f => f.Type == ManagedReferenceTypes.Registry))
             return;
-        }
-        t_lenientRetryInProgress = true;
-        try
-        {
-            Interlocked.Increment(ref s_lenientAttempts);
-            __result = TryLenientRead(__instance);
-            if (__result is not null)
-            {
-                Interlocked.Increment(ref s_lenientSucceeded);
-            }
-            else
-            {
-                Interlocked.Increment(ref s_lenientFailed);
-            }
-        }
-        finally
-        {
-            t_lenientRetryInProgress = false;
-        }
-        // 容错也失败：此时才写诊断文件（避免诊断文件刷屏）
-        if (__result is null)
-        {
-            DiagnoseMonoBehaviourLoadFailure(__instance, ref __result);
-        }
-    }
 
-    private static SerializableStructure? TryLenientRead(UnloadedStructure instance)
-    {
-        try
+        Interlocked.Increment(ref s_lenientAttempts);
+        if (reader.Position > 0 && reader.Position <= reader.Length)
         {
-            IMonoBehaviour mb = instance.MonoBehaviour;
-            IMonoScript? script = mb.ScriptP;
-            if (script is null)
-            {
-                return null;
-            }
-            string? failureReason = null;
-            SerializableStructure? structure = script.GetBehaviourType(instance.AssemblyManager, out failureReason)?.CreateSerializableStructure();
-            if (structure is null)
-            {
-                return null;
-            }
-
-            EndianSpanReader reader = new EndianSpanReader(instance.StructureData, mb.Collection.EndianType);
-            t_lenientReadMode = true;
-            try
-            {
-                // 与上游 UnloadedStructure.LoadStructure 相同：IAssemblyManager
-                // 实现 ITypeResolver，用它解析脚本类型。
-                if (structure.TryRead(ref reader, mb, instance.AssemblyManager))
-                {
-                    mb.Structure = structure;
-                    return structure;
-                }
-                return null;
-            }
-            finally
-            {
-                t_lenientReadMode = false;
-            }
+            __result = true;
+            Interlocked.Increment(ref s_lenientSucceeded);
         }
-        catch (Exception ex)
+        else
         {
-            Console.WriteLine(
-                $"[MonoBehaviourRead] lenient retry threw for " +
-                $"'{instance.MonoBehaviour.ScriptP?.GetFullName() ?? "?"}': {ex.GetType().Name}: {ex.Message}");
-            return null;
+            Interlocked.Increment(ref s_lenientFailed);
         }
     }
 
@@ -242,6 +137,7 @@ internal static class MonoBehaviourReadPatch
     /// 把 MonoBehaviour 加载失败的详细信息写入独立诊断文件，便于分析根因。
     /// 诊断文件：{DiagnosticFilePath}
     /// </summary>
+    [PatchMethod(typeof(UnloadedStructure), nameof(UnloadedStructure.LoadStructure))]
     public static void DiagnoseMonoBehaviourLoadFailure(UnloadedStructure __instance, ref SerializableStructure? __result)
     {
         if (__result is not null)
