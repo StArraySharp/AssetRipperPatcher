@@ -420,7 +420,6 @@ internal static class SpriteOutlineRepairPatch
         byte[] pixels,
         int textureWidth,
         int textureHeight,
-            float pixelsToUnits,
         Rectf rect,
         Vector2 offset,
         byte alphaTolerance,
@@ -429,8 +428,9 @@ internal static class SpriteOutlineRepairPatch
     {
         List<List<Vector2>> contours = new();
         hasError = SpriteUtility.GenerateSpriteOutline(
-                pixels, textureWidth, textureHeight, pixelsToUnits,
-            rect, offset,
+            pixels, textureWidth, textureHeight,
+            // importer 的轮廓、覆盖率判断和 pivot 偏移都使用像素。仅运行时网格需要除以实际 PPU。
+            pixelsToUnits: 1.0F, rect, offset,
             detail: 1.0F,
             alphaTolerance: alphaTolerance,
             holeDetection: true,
@@ -517,7 +517,7 @@ internal static class SpriteOutlineRepairPatch
 
             return BuildOutlineFromPixels(
                 pixels, textureWidth, textureHeight, rect, offset,
-                sprite.PixelsToUnits, rectWidth, rectHeight, SpriteNameOf(sprite),
+                rectWidth, rectHeight, SpriteNameOf(sprite),
                 AppState.SpriteAlphaTolerance);
         }
         catch (Exception ex)
@@ -541,7 +541,6 @@ internal static class SpriteOutlineRepairPatch
         int textureHeight,
         Rectf rect,
         Vector2 offset,
-        float pixelsToUnits,
         float rectWidth,
         float rectHeight,
         string spriteName,
@@ -557,13 +556,13 @@ internal static class SpriteOutlineRepairPatch
             // 实测：某密集网格图集的 28 个切片在 extrude=0 下只产出 6 个点，
             // 而 extrude=1 能正常闭合；反过来某多切片图集在 extrude=1 下会整体偏移。
             List<List<Vector2>> contours = GenerateAlphaContours(
-                pixels, textureWidth, textureHeight, pixelsToUnits, rect, offset,
+                pixels, textureWidth, textureHeight, rect, offset,
                 tolerance, extrude: 0, out hasError);
 
             if (!IsContoursUsable(contours, rectWidth, rectHeight))
             {
                 List<List<Vector2>> retry = GenerateAlphaContours(
-                    pixels, textureWidth, textureHeight, pixelsToUnits, rect, offset,
+                    pixels, textureWidth, textureHeight, rect, offset,
                     tolerance, extrude: 1, out _);
                 if (IsContoursUsable(retry, rectWidth, rectHeight))
                 {

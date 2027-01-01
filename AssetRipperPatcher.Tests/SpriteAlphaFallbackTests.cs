@@ -44,11 +44,27 @@ public class SpriteAlphaFallbackTests
         Rectf rect = new(0.0F, 0.0F, Size, Size);
         return SpriteOutlineRepairPatch.BuildOutlineFromPixels(
             pixels, Size, Size, rect, Vector2.Zero,
-            pixelsToUnits: 1.0F, rectWidth: Size, rectHeight: Size, spriteName: "test",
+            rectWidth: Size, rectHeight: Size, spriteName: "test",
             fixedTolerance: fixedTolerance);
     }
 
     private int Points(List<List<Vector2>> contours) => contours.Sum(c => c.Count);
+
+    [TestCase(255)]
+    [TestCase(60)]
+    public void Importer_outline_keeps_pixel_size_and_pivot_offset(int peak)
+    {
+        Vector2 offset = new(11.5F, -7.25F);
+        var contours = SpriteOutlineRepairPatch.BuildOutlineFromPixels(
+            MakeSoftCircle(24.0F, (byte)peak), Size, Size, new Rectf(0, 0, Size, Size),
+            offset, Size, Size, "floor");
+        var points = contours.SelectMany(path => path).Select(p => p + offset).ToArray();
+        Assert.That(points, Is.Not.Empty);
+        Assert.That(points.Min(p => p.X), Is.EqualTo(-24).Within(2));
+        Assert.That(points.Max(p => p.X), Is.EqualTo(24).Within(2));
+        Assert.That(points.Min(p => p.Y), Is.EqualTo(-24).Within(2));
+        Assert.That(points.Max(p => p.Y), Is.EqualTo(24).Within(2));
+    }
 
     [Test]
     public void Opaque_artwork_is_usable_at_the_primary_tolerance()
